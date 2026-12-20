@@ -14,6 +14,9 @@ def options(argv=None):
     a.add_argument('--references',nargs='+',type=Path,help='Two or three mix references')
     a.add_argument('--out',required=True,type=Path,help='New output directory')
     a.add_argument('--wavelength',type=Path,help='Wavelength executable (default WAVELENGTH_EXE or PATH)')
+    sounds=a.add_mutually_exclusive_group()
+    sounds.add_argument('--inventory',type=Path,help='Private studio inventory directory to use for instrument and kit trials')
+    sounds.add_argument('--generated-only',action='store_true',help='Use the original fixed synthesized instruments without sound trials')
     a.add_argument('--ffmpeg',type=Path,help='Audio decoder for non-native files (default FFMPEG_EXE or PATH)')
     a.add_argument('--bpm',type=float,help='Optional external tempo hint')
     a.add_argument('--meter',type=int,help='Optional number of quarter-note beats in a bar')
@@ -27,6 +30,7 @@ def options(argv=None):
     if p.meter is not None and not 2<=p.meter<=12:a.error('Meter must be between 2 and 12')
     if p.port is not None and not 1<=p.port<=65535:a.error('Invalid port')
     if p.resume:
+        if p.inventory or p.generated_only:a.error('Resume uses the saved instrument bank')
         if any(v is not None for v in (p.source,p.references,p.bpm,p.meter)):a.error('A resumed run keeps its original inputs and timing')
     elif not p.source or len(p.references or []) not in (2,3):
         a.error('Provide --source and two or three tracks under --references')
@@ -43,7 +47,9 @@ def main(p):
         unstage(folder)
     else:
         require(not folder.exists() or not any(folder.iterdir()),'Output must be empty')
-    if not (folder/'native.json').exists():wl=executable('wavelength',p.wavelength)
+    wl=None
+    if not (folder/'native.json').exists() or 'soundBank' in load(folder/'native.json'):
+        wl=executable('wavelength',p.wavelength)
     folder.mkdir(parents=True,exist_ok=True)
     server=None
     if p.port:
@@ -54,7 +60,11 @@ def main(p):
         Thread(target=server.serve_forever,daemon=True).start()
         print(f'http://127.0.0.1:{p.port}/',flush=True)
     try:
-        if not p.resume:stage(folder,p.source,p.references,p.ffmpeg,p.bpm,p.meter)
+        if not p.resume:
+            if not p.generated_only:
+                from studio_loop import inventory
+                inventory(folder,wl,p.inventory)
+            stage(folder,p.source,p.references,p.ffmpeg,p.bpm,p.meter)
         if not (folder/'plan.json').is_file():transcribe(folder)
         if not (folder/'native.json').exists():
             partial=folder/'Wavelength'
@@ -63,11 +73,15 @@ def main(p):
                 # Retain any partial studio assets before rebuilding.
                 import uuid
                 partial.rename(folder/('interrupted-'+uuid.uuid4().hex))
-            native(folder,wl)
+            if 'inventoryHash' in load(folder/'inputs.json'):
+                from studio_loop import initialize
+                initialize(folder,wl)
+            else:
+                native(folder,wl)
         if (folder/'selection.json').is_file():
             p.max_passes=len(Status(folder).data['passes'])
         from tuning import tune
-        selected=tune(folder,p.max_passes,p.workers)
+        selected=tune(folder,p.max_passes,p.workers,wl)
         print('Selected pass',selected,folder/'master.wav',flush=True)
     except (Exception,KeyboardInterrupt) as exc:
         Status(folder).update('Paused',str(exc) or 'Interrupted')

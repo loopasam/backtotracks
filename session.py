@@ -28,6 +28,8 @@ def stage(folder,source,refs,ffmpeg=None,bpm=None,meter=None):
             names.append(f.stem)
             live.data.setdefault('proSpectra',[]).append(spectrum(z))
     manifest=dict(files=specs,bpm=bpm,beats_per_bar=meter)
+    if (folder/'inventory.json').is_file():
+        manifest['inventoryHash']=digest(folder/'inventory.json')
     dump(folder/'inputs.json',manifest)
     live.update('Inputs','Audio snapshot complete. Only the source and professional recordings enter the analysis.',references=names)
     return manifest

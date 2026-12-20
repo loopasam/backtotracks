@@ -10,6 +10,52 @@ from tuning import verify_history,propose,correct
 from assessment import prefer,training_feedback
 from grader import Grader
 
+def replay_sounds(folder,wl,tmp,plan,source,pros,inputs,state):
+    """Replay the frozen initial assignment and each accepted substitution from MIDI."""
+    import studio_loop as loop
+    from studio_plan import targets
+    proof=load(folder/'selection.json')
+    chosen=state['selected']
+    winner=state['passes'][chosen-1]['sound']
+    require(proof['selected']==chosen and proof['sound']==winner==load(folder/'sounds.json'),
+            'Changed instrument winner')
+    require(loop.hashes(folder/'Wavelength')==winner['projectHashes'],'Changed winning project')
+    require(digest(folder/'master.wav')==proof['sha256'],'Modified master')
+    goals=targets(pros,plan,inputs)
+    require(goals==load(folder/'targets.json'),'Mix targets differ')
+    g=Grader(source,plan,pros)
+    catalog=load(folder/'inventory.json')
+    bank=load(folder/'Sounds/options.json')
+    chain=[]
+    mixes=[]
+    for row in state['passes']:
+        if not row['accepted']:
+            continue
+        i=row['id']
+        f=tmp/'passes'/str(i)
+        original=folder/'passes'/str(i)
+        cfg=load(original/'config.json')
+        if cfg['kind']=='mix':
+            out=loop.processed(x,g,goals,cfg['controls'])
+            mixes.append(cfg['controls'])
+        else:
+            picks=loop.assigned(bank,cfg['ids'])
+            raw=loop.capture(f/'Wavelength',wl,source,plan,picks,catalog)
+            for name in ('job.json','Song.mid'):
+                require(digest(f/'Wavelength'/name)==row['sound']['projectHashes'][name],
+                        f'Pass {i} differs: '+name)
+            out=loop.rebuild(raw,g,goals,mixes)
+        print_stems(f,out)
+        _,x=verified(f)
+        verified(original)
+        require(digest(f/'Stems/manifest.json')==digest(original/'Stems/manifest.json'),
+                f'Pass {i} differs')
+        chain.append(i)
+        print('Identical rendered audio and stems for pass',i,flush=True)
+    require(chain[-1]==chosen and digest(f/'render.wav')==proof['sha256'],'Master differs')
+    print('All decisions verified. Bit-identical master',proof['sha256'])
+    return chain
+
 def replay(folder,wl):
     folder=Path(folder).resolve()
     status=Status(folder).data
@@ -17,11 +63,12 @@ def replay(folder,wl):
     verify_history(folder,status)
     require(digest(wl)==load(folder/'native.json')['exe'],'Use the original Wavelength binary')
     source,pros,inputs=unstage(folder)
+    adaptive='soundBank' in load(folder/'native.json')
     parent=None
     rows=None
     chain=[]
     decisions={}
-    for r in status['passes']:
+    for r in ([] if adaptive else status['passes']):
         i=r['id']
         if parent:
             label,cfg=propose(training_feedback(rows),i,i-parent-1)
@@ -33,7 +80,8 @@ def replay(folder,wl):
             chain.append(i)
             rows=r['training']
             parent=i
-    require(parent==load(folder/'selection.json')['selected']==status['selected'],'Invalid winner')
+    if not adaptive:
+        require(parent==load(folder/'selection.json')['selected']==status['selected'],'Invalid winner')
     require(digest(folder/'master.wav')==load(folder/'selection.json')['sha256'],'Modified master')
     with tempfile.TemporaryDirectory() as tmp:
         tmp=Path(tmp)
@@ -44,6 +92,8 @@ def replay(folder,wl):
         dump(tmp/'inputs.json',inputs)
         plan=transcribe(tmp)
         require(plan==load(folder/'plan.json'),'Transcription differs')
+        if adaptive:
+            return replay_sounds(folder,wl,tmp,plan,source,pros,inputs,status)
         native(tmp,wl)
         require(digest(tmp/'Wavelength/Song.mid')==digest(folder/'Wavelength/Song.mid'),'MIDI differs')
         goal=load(tmp/'targets.json')

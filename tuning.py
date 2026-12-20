@@ -42,13 +42,22 @@ def propose(feedback,attempt,alternate=0):
 def verify_history(folder,state):
     native=load(folder/'native.json')
     require(native['analysis']==digest(folder/'plan.json') and native['wav']==digest(folder/'passes/1/render.wav'),'Baseline changed')
+    project=folder/'Wavelength'
+    if 'soundBank' in native:
+        import studio_loop
+        project=studio_loop.project(folder,1)
+        for file,h in native['soundBank'].items():
+            require(h==digest(folder/file),'Sound bank changed: '+file)
+        bank=load(folder/'Sounds/options.json')
     for file,h in native['assets'].items():
-        require(h==digest(folder/'Wavelength'/file),'Native project changed')
+        require(h==digest(project/file),'Native project changed')
     winner=None
     for i,row in enumerate(state['passes'],1):
         f=folder/'passes'/str(i)
         require(i==row['id'] and row['parent']==winner and row==load(f/'record.json'),'Invalid pass journal')
         require(row['renderSha256']==digest(f/'render.wav') and row['training']==load(f/'training.json'),'Pass changed')
+        if 'soundBank' in native:
+            studio_loop.check_pass(folder,row,state['passes'][:i-1],bank,native)
         if row['accepted']:winner=i
     require(winner==state.get('selected'),'Incorrect parent')
 
@@ -59,15 +68,23 @@ def render(folder,i,s,parent,cfg):
     out=correct(x,g.source,g.plan,goals,cfg,g._parts if cfg.get('roles') else None)
     print_stems(folder/'passes'/str(i),master(out,goals['targetLufs']))
 
-def tune(folder,max_passes=7,workers=2):
+def tune(folder,max_passes=7,workers=2,wl=None):
     folder=Path(folder).resolve()
     state=Status(folder).data
     require(not state['finished'],'Run already locked')
     verify_history(folder,state)
+    native=load(folder/'native.json')
+    adaptive='soundBank' in native
+    if adaptive:
+        import studio_loop
+        wl=executable('wavelength',wl)
+        require(digest(wl)==native['exe'],'Wavelength changed')
+        bank=load(folder/'Sounds/options.json')
     require(max_passes>=max(1,len(state['passes'])),'Pass limit below current count')
     with Session(folder,workers) as s:
         status=s.live
-        parent=status.data.get('selected') or s.score(1,'New Wavelength take')
+        baseline=load(folder/'passes/1/config.json')['change'] if adaptive else 'New Wavelength take'
+        parent=status.data.get('selected') or s.score(1,baseline)
         reason='Pass budget reached'
         for i in range(len(status.data['passes'])+1,max_passes+1):
             rows=load(folder/'passes'/str(parent)/'training.json')
@@ -79,19 +96,28 @@ def tune(folder,max_passes=7,workers=2):
                 reason='Four consecutive proposals rejected'
                 break
             fb=training_feedback(rows)
-            name,cfg=propose(fb,i,misses)
-            status.update('Correction',f'Pass {i} of {max_passes} · {name} from pass {parent}.')
-            f=folder/'passes'/str(i)
-            dump(f/'config.json',dict(parent=parent,change=name,controls=cfg,feedback=fb))
-            render(folder,i,s,parent,cfg)
+            if adaptive:
+                name=studio_loop.render_pass(folder,wl,i,s,parent,fb,bank)
+            else:
+                name,cfg=propose(fb,i,misses)
+                status.update('Correction',f'Pass {i} of {max_passes} · {name} from pass {parent}.')
+                f=folder/'passes'/str(i)
+                dump(f/'config.json',dict(parent=parent,change=name,controls=cfg,feedback=fb))
+                render(folder,i,s,parent,cfg)
             parent=s.score(i,name,parent)
         proof=folder/'selection.json'
         selected=folder/'passes'/str(parent)
         h=digest(selected/'render.wav')
+        winner=status.data['passes'][parent-1]
+        locked=dict(sound=winner['sound']) if adaptive else {}
         if proof.exists():
-            require(load(proof)['sha256']==h,'The validation choice cannot be changed')
+            saved=load(proof)
+            require(saved['sha256']==h and saved['selected']==parent and saved.get('sound')==winner.get('sound'),
+                    'The validation choice cannot be changed')
         else:
-            dump(proof,dict(selected=parent,sha256=h,stop=reason,locked=utc(),limit=max_passes))
+            dump(proof,dict(selected=parent,sha256=h,stop=reason,locked=utc(),limit=max_passes,**locked))
+        if adaptive:
+            studio_loop.finalize(folder,winner)
         rows=s.validate(parent)
         verified(selected)
         shutil.copyfile(selected/'render.wav',folder/'master.wav')

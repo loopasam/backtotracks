@@ -1,6 +1,6 @@
 ![Back to Tracks — from a stereo mix to editable parts](docs/cover.svg)
 
-**Back to Tracks** rebuilds an instrumental recording as an editable [Wavelength](https://wavelength.run/) project. Give it one song and two or three mix references. It transcribes the parts, synthesizes instruments, renders a new performance and compares successive mixes locally.
+**Back to Tracks** rebuilds an instrumental recording as an editable [Wavelength](https://wavelength.run/) project. Give it one song and two or three mix references. It transcribes the parts, auditions instruments and drum kits, renders new performances and compares successive mixes locally.
 
 [Quick start](#quick-start) · [Studio setup](#studio-setup) · [Outputs](#outputs) · [How scoring works](#how-scoring-works) · [Tests](#tests)
 
@@ -24,6 +24,8 @@ To check what's available on this machine, start with [Studio setup](#studio-set
 python reproduce.py --source song.wav --references mix-a.wav mix-b.wav --out runs/first --port 8800
 ```
 
+By default, the controller can replace instruments and drum hits using Wavelength's built-in sounds and locally generated samples. To add your own library, [create an inventory](#studio-setup) and pass its directory with `--inventory runs/setup`. The inventory stays unchanged. Use `--generated-only` for the original fixed-instrument workflow.
+
 Open [the live dashboard](http://127.0.0.1:8800/) while the command runs. Listen to the source and any pass, compare spectra, and see which adjustments the grader kept or rolled back. After the run, reopen the same dashboard with `python serve.py runs/first --port 8800`.
 
 - **Audio inputs** must be at least four seconds long. The reader supports mono and stereo 48 kHz PCM WAV files at 16, 24 or 32 bits. Install [FFmpeg](https://ffmpeg.org/download.html) for other sample rates or formats. Use `FFMPEG_EXE` if it is outside PATH.
@@ -43,6 +45,12 @@ python studio.py --verify --out runs/setup
 - Add `--check-playback` to the scan for short synthetic MIDI checks. Discovery alone does not render audio.
 - Open `Inventory.md` for coverage and warnings. `catalog.json` keeps the full file index, sample banks, kit maps, plug-ins, presets and documented effects. Setup chooses no sounds or mix settings.
 
+To use that inventory in production, run a separate command in a fresh directory.
+
+```sh
+python reproduce.py --inventory runs/setup --source song.wav --references mix-a.wav mix-b.wav --out runs/with-library --port 8800
+```
+
 [Inventory checks and the production boundary](docs/studio.md)
 
 ## Outputs
@@ -61,11 +69,13 @@ The export command builds and verifies `runs/first/Studio.zip`. Choose what to o
 | Remix the processed audio | `Stems/` · lead, pad, bass, drums, hats and effects return |
 | Inspect a decision | `selection.json`, `validation.json` and the reports under `passes/` |
 
+The exported job uses the winning sounds. The archive includes generated media. Third-party samples, plug-in files and saved states stay on your machine. To move a project, read `Read me.txt` in the archive for relinking instructions. The local run's `Wavelength/job.json` keeps the original paths.
+
 The MIDI and Wavelength job capture the performance **before** the offline mix corrections. To reproduce the selected master exactly, line up all six printed stems at time zero with unity gain. Include `residual.wav`, which carries the effects return and rounding remainder.
 
 ## How scoring works
 
-The first render gives the system a baseline. Each new proposal starts from the best accepted pass. The controller can adjust instrument levels, bass timing, chord voicing, transients, dynamics, tone and stereo width. A weaker proposal stays in the history so you can inspect it without losing the better mix.
+The first render gives the system a baseline. Each new proposal starts from the best accepted pass. The controller can swap individual instruments, drum hits and coordinated kits. It can also adjust instrument levels, bass timing, chord voicing, transients, dynamics, tone and stereo width. A weaker proposal stays in the history so you can inspect it without losing the better mix.
 
 | Score | Target | What it measures |
 | --- | ---: | --- |
@@ -96,6 +106,8 @@ The grader evaluates up to **36 measures and 10 quality gates**. It chooses pass
 ```sh
 python -m unittest discover -s . -p "test_*.py" -v
 ```
+
+Set `BTT_INTEGRATION=1` before running the suite to include a four-pass test that interrupts and resumes after a replacement, then checks replay and export. It needs Wavelength.
 
 Tests synthesize their own signals. Native integration tests require Wavelength and are skipped if the CLI is unavailable. The full suite has been exercised on Windows with Python 3.12, NumPy 2.3.5 and Wavelength 0.6.0.
 

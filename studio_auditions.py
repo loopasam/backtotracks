@@ -11,7 +11,7 @@ from session import unstage
 from studio_catalog import shortlist
 from studio_plan import generated, prepare, requirements, windows
 from studio_probe import audition
-from studio_selection import choose, context, evaluate_fx, listen, track, _metrics
+from studio_selection import choose, context, evaluate_fx, identity, listen, track, _metrics
 
 
 def build_tracks(picks,notes):
@@ -78,23 +78,65 @@ def check_setup(wl,scratch,clips,picks,goals):
     return reports
 
 
+def qualify(folder,wl,scratch,bank,results,needs,catalog):
+    """Filter unusable mappings before either the first choice or a future swap."""
+    from studio_assets import pins
+    options={}
+    for k,rows in results.items():
+        sounds={identity(k,i):v for i,v in enumerate(bank[k])}
+        usable=[]
+        for row in rows:
+            spec=sounds[row['id']]
+            if 'loss' not in row:
+                # No sound selection evidence for a role heard only outside the auditions.
+                # Keep the synthesized default fixed. Never rank on a reserved passage.
+                if spec['kind']!='generated' or row['errors']!=['No active training evidence for this role']:
+                    continue
+                row.update(loss=1.,gainDb=-12.,fallback=True)
+            check=key_checks(wl,scratch,{k:spec},needs)[k]
+            row['coverage']=check
+            try:
+                require(not check['failed'],'Missing keys at test velocities')
+                assets=pins({k:spec},catalog)
+            except (OSError,ValueError) as exc:
+                row['errors'].append(str(exc))
+                del row['loss']
+                continue
+            usable.append(dict(**spec,id=row['id'],gainDb=row['gainDb'],fx=[],
+                               loss=row['loss'],assets=assets))
+        options[k]=usable
+        rows.sort(key=lambda r:r.get('loss',1e5))
+    dump(folder/'auditions.json',results)
+    return options
+
+
 def propose_sounds(folder,wl,source,plan,catalog,goals,scratch,live):
     """Generate a proposal for a production trial. No ranking occurs in inventory."""
-    candidates=shortlist(catalog)
     live.update('Audition','Separating non-reserved excerpts and building sound requirements.')
     spans=windows(plan,source)
     clips=[prepare(plan,source,w) for w in spans]
     needs=requirements(plan,clips)
+    candidates=shortlist(catalog,needs)
     built=generated(folder,plan,source)
     bank={k:list(candidates[k])+([built[k]] if k in built else []) for k in needs}
     dump(folder/'bank.json',bank)
     def say(detail):
         live.update('Audition',detail)
     results=listen(folder,wl,scratch,bank,clips,say)
+    say('Checking candidate assets and MIDI key coverage before ranking.')
+    options=qualify(folder,wl,scratch,bank,results,needs,catalog)
     say('Comparing shortlisted kick and bass pairs at matched stem levels.')
     picks,pairs=choose(bank,results,clips,scratch,goals)
     dump(folder/'pairs.json',pairs)
     changes=evaluate_fx(wl,scratch,clips,picks,goals,say)
+    # Keep the role's processing and matched-level adjustment across replacements.
+    for k,pick in picks.items():
+        base=next(r for r in options[k] if r['id']==pick['id'])
+        offset=pick['gainDb']-base['gainDb']
+        for r in options[k]:
+            r['fx']=pick['fx']
+            r['gainDb']=round(float(np.clip(r['gainDb']+offset,-48,12)),4)
+    dump(folder/'options.json',options)
     dump(folder/'effects.json',changes)
     live.update('Audition','Checking individual MIDI keys at soft and strong velocities.')
     coverage=key_checks(wl,scratch,picks,needs)

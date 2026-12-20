@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -51,7 +52,7 @@ def _project(job, add):
             for line in bank.read_text('utf-8-sig').splitlines():
                 if not line.strip():
                     continue
-                match = re.fullmatch(r'<region>\s+sample=([\w.-]+\.wav)(?:\s+[\w]+=[\w.+-]+)*\s*', line.strip())
+                match = re.fullmatch(r'<region>\s+sample=([\w.-]+\.wav)(?:\s+(?!sample=)[\w]+=[\w.+-]+)*\s*', line.strip())
                 require(match, 'Invalid generated SFZ region')
                 libraries.add('media/' + match[1])
         else:
@@ -62,6 +63,93 @@ def _project(job, add):
         sample = add('Wavelength/' + name)
         with wave.open(str(sample), 'rb') as w:
             require(w.getnframes() and w.getframerate() == SR, 'Invalid sampler asset')
+
+
+_ABSOLUTE = re.compile(r'[a-zA-Z]:[/\\]|\\\\|(?<![\w.-])/(?!\s|$)|~[/\\]')
+
+
+def _redact(value):
+    """Remove stray local paths in diagnostic strings or dictionary keys."""
+    if isinstance(value, dict):
+        return {k: _redact(v) for k, v in value.items() if not _ABSOLUTE.search(k)}
+    if isinstance(value, list):
+        return [_redact(v) for v in value]
+    if isinstance(value, str) and _ABSOLUTE.search(value):
+        return '[local path omitted]'
+    return value
+
+
+def _portable(folder, job, choices, sound, add):
+    """Rewrite the verified winning project in memory. Never open external assets."""
+    media = folder / 'Sounds/generated/media'
+    picks = choices['choices']
+    require({k: r['id'] for k, r in picks.items()} == sound['ids'], 'Wrong studio choices')
+    tracks = job['tracks']
+    require(len(tracks) == len(picks) and {t['name'] for t in tracks} == set(picks),
+            'Wrong studio tracks')
+    links = {}
+    public = {k: choices[k] for k in ('version', 'method', 'sampleRate', 'frames', 'tempo',
+              'beatsPerBar', 'origin', 'gains', 'settings') if k in choices}
+    public['choices'] = {}
+    for track in tracks:
+        role = track['name']
+        require(role in ('lead', 'pad', 'bass', 'kick', 'snare', 'hats'), 'Unexpected studio role')
+        pick = picks[role]
+        spec = {k: track[k] for k in ('plugin', 'preset', 'state', 'sampler') if k in track}
+        require(spec == pick['sound'], 'Instrument and job disagree')
+        local = pick['kind'] == 'generated'
+        if local:
+            sampler = spec.get('sampler', {})
+            require(spec.get('plugin') == 'builtin:sampler' and 'state' not in spec
+                    and (('sfz' in sampler) != ('kit' in sampler))
+                    and isinstance(sampler.get('kit', {}), dict)
+                    and all(isinstance(v, str) for v in sampler.get('kit', {}).values())
+                    and not {'sample', 'multisample'}.intersection(sampler), 'Unexpected generated instrument')
+
+        def relink(raw, slot):
+            require(isinstance(raw, str) and raw, 'Missing studio path')
+            if local:
+                path = Path(raw)
+                require(path.parent == media and path.is_absolute() and '..' not in path.parts,
+                        'Unsafe generated media path')
+                return 'media/' + path.name
+            # Preserve repeated MIDI-key aliases without exposing a private basename.
+            if raw not in links:
+                ext = Path(raw).suffix.lower()
+                ext = ext if re.fullmatch(r'\.[a-z0-9]{1,12}', ext) else ''
+                links[raw] = f'external/{role}-{slot}{ext}'
+            return links[raw]
+
+        if 'state' in spec:
+            track['state'] = spec['state'] = relink(spec['state'], 'state')
+        sampler = spec.get('sampler', {})
+        for slot in ('sample', 'sfz', 'multisample', 'kit'):
+            if slot not in sampler:
+                continue
+            if slot == 'kit' and isinstance(sampler[slot], dict):
+                kit = sampler[slot]
+                for key in sorted(kit):
+                    require(re.fullmatch(r'[0-9]{1,3}', key), 'Invalid kit key')
+                    entry = kit[key]
+                    if isinstance(entry, dict):
+                        entry['file'] = relink(entry['file'], 'key-' + key)
+                    else:
+                        kit[key] = relink(entry, 'key-' + key)
+            else:
+                sampler[slot] = relink(sampler[slot], slot)
+        public['choices'][role] = dict({k: pick[k] for k in (
+            'id', 'kind', 'name', 'gainDb', 'loss', 'fx', 'parameters', 'aliases', 'kitId') if k in pick},
+            sound=spec)
+
+        if local:
+            def include(arc):
+                name = 'Sounds/generated/' + arc.removeprefix('Wavelength/')
+                expected = pick['assets'].get(str(folder / name))
+                require(expected, 'Unpinned generated media')
+                return add(name, expected, arc=arc)
+            _project({'tracks': [track]}, include)
+    require(_redact(job) == job, 'Unrecognized local path in studio job')
+    return public, sorted(links.values())
 
 
 def package(folder):
@@ -75,7 +163,7 @@ def package(folder):
         require(key not in paths, 'Duplicate archive path ' + key)
         paths[key] = f
         hashes[key] = digest(f)
-        require(not expected or hashes[key] == expected, 'Changed file ' + name)
+        require(expected is None or hashes[key] == expected, 'Changed file ' + name)
         return f
 
     state = load(add('status.json'))
@@ -98,15 +186,33 @@ def package(folder):
 
     native = load(add('native.json'))
     add('plan.json', native['analysis'])
-    project = {name: add('Wavelength/' + name, native['assets'][name])
+    journal = {r['id']: r for r in state['passes']}
+    require(len(journal) == len(state['passes']) and chosen in journal and 1 in journal, 'Invalid journal')
+    studio = 'soundBank' in native
+    expected = native['assets']
+    rewritten, links = {}, []
+    if studio:
+        sound = load(add('sounds.json'))
+        require(sound and sound == lock.get('sound') == journal[chosen].get('sound'),
+                'Selected sound lock mismatch')
+        expected = sound['projectHashes']
+        require(journal[1]['sound']['projectHashes'] == native['assets'], 'Baseline project mismatch')
+    else:
+        require('sound' not in lock and 'sound' not in journal[chosen], 'Missing sound bank lock')
+    require(all(isinstance(expected.get(name), str) and expected[name]
+                for name in ('job.json', 'Song.mid', 'choices.json')), 'Missing project hash')
+    project = {name: add('Wavelength/' + name, expected[name])
                for name in ('job.json', 'Song.mid', 'choices.json')}
     with project['Song.mid'].open('rb') as midi:
         require(midi.read(4) == b'MThd', 'Invalid MIDI header')
     job = load(project['job.json'])
-    _project(job, add)
+    if studio:
+        public, links = _portable(folder, job, load(project['choices.json']), sound, add)
+        rewritten.update({'Wavelength/job.json': job, 'Wavelength/choices.json': public})
+    else:
+        _project(job, add)
 
     # Only follow the selected ancestry. Discarded alternatives stay in the journal.
-    journal = {r['id']: r for r in state['passes']}
     require(journal[chosen]['renderSha256'] == hashes['master.wav'], 'Selection hash mismatch')
     require(journal[1]['renderSha256'] == native['wav'], 'Baseline hash mismatch')
     lineage = []
@@ -118,22 +224,29 @@ def package(folder):
         require(row['accepted'] and row == load(add(prefix + 'record.json')), 'Pass journal mismatch')
         require(row['training'] == load(add(prefix + 'training.json')), 'Training report mismatch')
         parent = row['parent']
-        if parent is not None:
-            cfg = load(add(prefix + 'config.json'))
-            require(cfg['parent'] == parent and parent < i, 'Controller parent mismatch')
+        if parent is not None or studio:
+            cfg = load(add(prefix + 'config.json', row['sound']['configHash'] if studio else None))
+            require(cfg['parent'] == parent and (parent is None or parent < i), 'Controller parent mismatch')
         lineage.append(i)
         i = parent
     require(lineage[-1] == 1, 'Missing initial take')
+    if studio:
+        origin = sound['project']
+        require(origin in lineage and journal[origin]['sound']['projectHashes'] == expected
+                and journal[origin]['sound']['ids'] == sound['ids'], 'Wrong selected project origin')
     add(selected + 'score.json')
     for f in sorted((folder / selected).glob('section-*.json')):
         if re.fullmatch(r'section-[0-9]+\.json', f.name):
             add(selected + f.name)
-    for name in ('targets.json', 'inputs.json', 'validation.json', 'benchmark.json',
-                 'Results.md', 'Scorecard.csv', 'summary.json', 'report.json'):
-        if (folder / name).is_file():
-            add(name)
+    reports = ('targets.json', 'inputs.json', 'validation.json', 'benchmark.json',
+               'Results.md', 'Scorecard.csv', 'summary.json', 'report.json')
+    for name in reports:
+        if studio and not name.endswith('.json'):
+            continue
+        if (folder / name).is_file() or (studio and name in native['soundBank']):
+            add(name, native['soundBank'].get(name) if studio else None)
     # No raw inputs, intermediate audio, native bounces, or arbitrary run files.
-    for f in sorted((folder / 'Comparison').rglob('*')):
+    for f in ([] if studio else sorted((folder / 'Comparison').rglob('*'))):
         if f.is_file() and f.suffix.lower() in {'.json', '.csv', '.md', '.txt'}:
             f.read_text('utf-8-sig')
             add(f.relative_to(folder).as_posix())
@@ -141,8 +254,28 @@ def package(folder):
         denied = {r.get(k) for r in load(paths['inputs.json'])['files'] for k in ('sha256', 'inputHash')}
         require(denied.isdisjoint(hashes.values()), 'An input recording was included')
 
+    extra = {}
+    relink = ''
+    if studio:
+        # Only these in-memory copies are changed. The original lock contains
+        # pre-redaction project hashes. SHA256SUMS verifies the portable files.
+        for name in list(paths):
+            if name.endswith('.json'):
+                doc = rewritten[name] if name in rewritten else load(paths[name])
+                safe = _redact(doc)
+                if name in rewritten or safe != doc:
+                    del paths[name]
+                    extra[name] = (json.dumps(safe, indent=2, allow_nan=False) + '\n').encode()
+        relink = ('\nThe original project hashes identify the locked local files. SHA256SUMS.txt\n'
+                  'verifies the portable copies. Local asset paths have been removed.\n')
+        if links:
+            relink += ('\nBefore rendering, install the required plug-ins and relink these missing\n'
+                       'assets in Wavelength/job.json to your own licensed files or folders.\n'
+                       'Use Wavelength/choices.json for instrument names and MIDI key assignments.\n'
+                       'The external files and plug-in states are excluded.\n\n'
+                       + ''.join('  ' + path + '\n' for path in links))
     notes = f"""Reproduction studio
-{state.get('title') or folder.name}
+{_redact(state.get('title') or ('Selected performance' if studio else folder.name))}
 
 Selected pass {chosen} · {frames/SR:.3f} seconds · {job['tempo']} BPM
 Controller lineage {' → '.join(str(k) for k in reversed(lineage))}
@@ -151,7 +284,7 @@ master.wav is the finished 48 kHz stereo, 24-bit print. Place all six Stems
 files at time zero, at unity and without normalization, warping or additional
 master processing. Include residual.wav for the return and rounding remainder.
 Their sum was verified sample for sample against the master.
-
+{relink}
 Wavelength/Song.mid contains the notes. To render the instrument performance
 with Wavelength, extract the whole archive, keep the media folder beside
 job.json and run this command inside Wavelength.
@@ -163,8 +296,8 @@ stems to reproduce the final balance. Controller settings and training results
 are under passes. The input recordings, which the offline tuning process
 requires, are excluded. The reports retain measurements and file identifiers.
 """
-    extra = {'Read me.txt': notes.encode('utf8')}
-    hashes['Read me.txt'] = hashlib.sha256(extra['Read me.txt']).hexdigest()
+    extra['Read me.txt'] = notes.encode('utf8')
+    hashes.update({name: hashlib.sha256(data).hexdigest() for name, data in extra.items()})
     extra['SHA256SUMS.txt'] = ''.join(f'{v}  {k}\n' for k, v in sorted(hashes.items())).encode('utf8')
     target = folder / 'Studio.zip'
     with tempfile.NamedTemporaryFile(dir=folder, suffix='.partial', delete=False) as temp:

@@ -55,6 +55,138 @@ class StudioCatalog(unittest.TestCase):
     def scan(self, *states):
         return studio.scan(self.base/"wavelength", [self.bank], states, self.scratch)
 
+    def mapped(self, name):
+        keys = [35, 36, 38, 40, 42, 44, 46]
+        zones = []
+        for key in keys:
+            path = self.file(f"{name}/sound-{key + 10}.wav")
+            zones.append(dict(key=key, file=path.name, recognised=True, extraTake=False))
+        kit = dict(kind="kit", name=name, path=str(self.bank/name), keyMap=zones)
+        self.maps.append(kit)
+        return kit
+
+    def test_complete_for_requested_score_only(self):
+        mapped=self.mapped('Minimal')
+        mapped['keyMap']=[x for x in mapped['keyMap'] if x['key'] in (36,38,42)]
+        c=self.scan()
+        requirements={k:dict(requiredKeys=[v]) for k,v in studio.KEYS.items()}
+        picks=studio.shortlist(c,requirements)
+        ids=set()
+        for k,key in studio.KEYS.items():
+            entry,=[x for x in picks[k] if x['kind']=='kit']
+            self.assertEqual(set(entry['sound']['sampler']['kit']),{str(key)})
+            ids.add(entry['kitId'])
+        self.assertEqual(len(ids),1)
+        requirements['hats']['requiredKeys'].append(44)
+        picks=studio.shortlist(c,requirements)
+        self.assertFalse(any('kitId' in x and x['kind']=='kit' for part in picks.values() for x in part))
+
+    def test_complete_maps_use_real_keys_and_fit_alongside_individual_hits(self):
+        for n in range(studio.LIMIT + 4):
+            self.mapped(f"Kit{n:02}")
+            for hit in ("Kick", "Snare", "Hihat"):
+                self.file(f"{hit} {n}.wav")
+        doc = self.scan()
+        original = json.dumps(doc)
+        with patch.object(Path, "exists", side_effect=AssertionError("stat")), \
+                patch.object(os, "walk", side_effect=AssertionError("rescan")):
+            choices = studio.shortlist(doc)
+        self.assertEqual(json.dumps(doc), original)
+        self.assertEqual(choices, studio.shortlist(json.loads(original)))
+        ids = set()
+        for role, keys in studio.KIT_KEYS.items():
+            rows = choices[role]
+            self.assertEqual(len(rows), studio.LIMIT)
+            self.assertEqual(rows[0]["kitId"], "builtin:drums")
+            self.assertEqual(rows[2]["kind"], "sample")
+            selected = rows[1]
+            ids.add(selected["kitId"])
+            self.assertEqual(selected["kitSource"], "mapped")
+            self.assertEqual(selected["kind"], "kit")
+            self.assertNotIn("kitId", selected["sound"])
+            self.assertEqual(selected["sound"]["sampler"]["kit"],
+                             {str(k):str(self.bank/"Kit00"/f"sound-{k+10}.wav") for k in keys})
+        self.assertEqual(len(ids), 1)
+
+    def test_partial_map_cannot_be_presented_as_a_complete_kit(self):
+        self.mapped("Partial")["keyMap"].pop()
+        self.mapped("Failed")["playback"] = dict(sounded=False)
+        self.mapped("Unknown")["keyMap"][4]["recognised"] = False
+        self.mapped("Extra")["keyMap"][4]["extraTake"] = True
+        self.mapped("Outside")["keyMap"][4]["file"] = "../Partial/sound-52.wav"
+        self.mapped("Missing")["keyMap"][4]["file"] = "gone.wav"
+        self.mapped("Combo")["keyMap"][4]["file"] = self.file("Combo/Kick Hat Combo.wav").name
+        doc = self.scan()
+        choices = studio.shortlist(doc)
+        self.assertFalse(any(r["kind"] == "kit" for r in choices["hats"]))
+        for role in ("kick", "snare"):
+            rows = [r for r in choices[role] if r["kind"] == "kit"]
+            self.assertEqual(len(rows), 6)
+            for row in rows:
+                self.assertNotIn("kitId", row)
+                self.assertNotIn("Failed", row["name"])
+                self.assertIn("partial", row["name"])
+                self.assertEqual(set(row["sound"]["sampler"]["kit"]), set(map(str,studio.KIT_KEYS[role])))
+
+    def test_related_one_shots_keep_source_and_articulation(self):
+        for pack in ("Set 1", "Set 2"):
+            for filename in ("Kick/Kick 505 1", "Snare/Snare 505", "Hihat/Hihat Closed 505",
+                             "Hihat/Hihat Open 505", "Kick/Kick 606", "Clap/Clap 606"):
+                self.file(f"{pack}/{filename}.wav")
+        self.file("Set 1/Hihat/Hihat Foot 505.wav")
+        self.file("Set 1/Kick/Kick 505 2.wav")
+        self.file("Set 1/Hihat/Hihat Open 606.wav")
+        self.file("Set 2/Hihat/Hihat Closed 606.wav")
+        self.file("Set 2/Snare/Snare 606.wav")
+        self.mapped("Other kit")
+        doc = self.scan()
+        choices = studio.shortlist(doc)
+        families = {}
+        for role in studio.KEYS:
+            self.assertEqual(choices[role][1]["kitSource"], "mapped")
+            groups = [r for r in choices[role] if r.get("kitSource") == "family"]
+            self.assertEqual(len(groups), 2)
+            for row in groups:
+                path = next(iter(row["sound"]["sampler"]["kit"].values()))
+                self.assertIn("505", path)
+                pack = Path(path).parent.parent.name
+                families.setdefault(pack, {})[role] = row
+        self.assertNotEqual(families["Set 1"]["kick"]["kitId"], families["Set 2"]["kick"]["kitId"])
+        for pack, rows in families.items():
+            self.assertEqual(len({r["kitId"] for r in rows.values()}), 1)
+            hats = rows["hats"]["sound"]["sampler"]["kit"]
+            self.assertIn("Closed", hats["42"])
+            self.assertIn("Open", hats["46"])
+            if pack == "Set 1":
+                self.assertIn("Foot", hats["44"])
+                self.assertNotIn("aliases", rows["hats"])
+                self.assertNotIn("aliases", rows["kick"])
+            else:
+                self.assertEqual(hats["44"], hats["42"])
+                self.assertEqual(rows["hats"]["aliases"], {"44":42})
+                self.assertEqual(rows["kick"]["aliases"], {"35":36})
+
+    def test_exclude_failed_probes_before_limits(self):
+        state = self.file("Keyboard.vstpreset")
+        self.plugins.append(dict(id="builtin:drums", playback=dict(sounded=False)))
+        self.maps.extend([dict(kind="multisample", name="Ambient", category="Synths",
+                               path=str(self.bank), playback=dict(sounded=True)),
+                          dict(kind="sfz", name="Piano", path=str(self.file("piano.sfz")),
+                               playback=dict(sounded=False))])
+        self.file("Kick.wav")
+        doc = self.scan(f"vst3:Keys={state}")
+        doc["states"][0]["playback"] = dict(sounded=False)
+        doc["presets"][0]["playback"] = dict(sounded=False)
+        for row in doc["files"]:
+            row["playback"] = dict(sounded=False)
+        choices = studio.shortlist(doc)
+        self.assertEqual([r["name"] for r in choices["lead"]], ["Ambient"])
+        self.assertTrue(all(not choices[role] for role in studio.KIT_KEYS))
+        del doc["states"][0]["playback"]
+        self.assertEqual(studio.shortlist(doc)["lead"][0]["kind"], "state")
+        doc["plugins"][0]["playback"] = dict(sounded=False)
+        self.assertEqual([r["name"] for r in studio.shortlist(doc)["lead"]], ["Ambient"])
+
     def test_inventory_is_complete_without_selection(self):
         count = studio.LIMIT + 5
         paths = [self.file(f"snare{n}.wav") for n in range(count)]

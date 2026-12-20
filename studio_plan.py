@@ -136,8 +136,9 @@ def generated(folder,plan,source):
     media.mkdir(parents=True)
     out={}
     melodic=[n for k in PITCHED for n in events[k]]
+    active=parts(plan)
     for k,rows in parts({'notes':events}).items():
-        if not rows:
+        if not rows and not active[k]:
             continue
         if k in PITCHED:
             data=instruments._observe_tone(x,rows,k,melodic)
@@ -154,4 +155,6 @@ def generated(folder,plan,source):
             sampler={'kit':files,'oneShot':True,'retrigger':'cut'}
         out[k]=dict(name='Generated '+cfg['name'],kind='generated',
                     sound={'plugin':'builtin:sampler','sampler':sampler},parameters=cfg)
+        if k not in PITCHED:
+            out[k]['kitId']='generated'
     return out

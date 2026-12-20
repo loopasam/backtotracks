@@ -28,7 +28,8 @@ def listen(folder, wl, scratch, bank, clips, progress):
                   and rms(c['reference'][role])>1e-7]
         rows=[dict(id=identity(role,i),name=spec['name'],kind=spec['kind'],
                    trials=[],errors=[],warnings=[]) for i,spec in enumerate(choices)]
-        progress(f'{role.capitalize()} · {len(choices)} instruments on {len(eligible)} excerpts')
+        unit='excerpt' if len(eligible)==1 else 'excerpts'
+        progress(f'{role.capitalize()} · {len(choices)} instruments on {len(eligible)} {unit}')
         for j,c in eligible:
             notes=c['notes'][role]
             tracks=[track(row['id'],spec['sound'],notes) for row,spec in zip(rows,choices)]

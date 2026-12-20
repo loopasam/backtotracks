@@ -30,8 +30,12 @@ Playback checks do not test every individual sample or articulation. An untested
 
 Verification checks the saved catalog checksum, Wavelength binary and existence of recorded local paths. It does not re-test playback, hash sample contents or find new files. Rescan into a new folder when the library changes. The production command refuses to resume an inventory directory.
 
-## Production boundary
+## Using this inventory in production
 
-Instrument and kit choices depend on each song and the other parts in the mix. They belong in production trials. A trial can propose alternatives, compare them on the same passages, then keep or roll back the change using the grader. The inventory stays unchanged throughout.
+Pass `--inventory runs/inventory` to a new production run. The controller snapshots the verified inventory into the private run directory. Without this flag it uses factory presets, built-in drums and synthesized samples. Only the production command has access to a song.
 
-`studio_catalog.shortlist(catalog)` constructs an initial candidate list on demand. `studio_auditions.propose_sounds` contains the excerpt comparisons and effect trials. These helpers are separate from setup. The current full production controller still uses its original sound-design path and does not yet run these proposals iteratively. Older saved experiments can still be opened with `studio_auditions.load_studio` or checked using `studio_auditions.verify`.
+The [audition code](../studio_auditions.py) constructs a bounded shortlist per part, checks each candidate against identical training excerpts and verifies playback of the required MIDI keys. It excludes failed playback entries, checks actual kit maps against the keys the score uses, and can assemble kits from matching families of one-shots. Where two drum articulations share a file the map records that alias. A missing note in a mapped kit remains missing.
+
+The [replacement policy](../studio_policy.py) compares alternatives during production using the current winner's training feedback. [The workflow guide](workflow.md) explains acceptance and rollback. For a finished run, `sounds.json` records the winning assignment, native performance pass and applied mix passes. The machine inventory never records a winner.
+
+A saved inventory contains private paths and may refer to executable plug-ins. Use trusted local catalogs. Keep your external sounds installed at the same locations for resume and replay. Rebuild the inventory after changes. Earlier standalone audition experiments can still be opened with `studio_auditions.load_studio` and checked with `studio_auditions.verify`.

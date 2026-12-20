@@ -64,6 +64,7 @@ footer{padding:17px 0;color:var(--muted);font-size:12px}.grow{flex:1;min-width:0
 </div>
 <details id="explain" class="panel" hidden><summary>Score breakdown and gate rules</summary><div class="compare"><div id="rules" class="table"></div><div id="components" class="table"></div></div></details>
 <section class="panel"><div class="title"><h2>Frequency spectrum</h2><span class="hint">dB · Log frequency</span></div><div id="spectra" class="legend"></div><div class="chart" id="spectrum"></div></section>
+<section class="panel" id="soundPanel" hidden><div class="title"><h2>Instruments and kit</h2><span class="hint" id="soundPass"></span></div><div id="sounds" class="table"></div><div id="soundWarnings" class="notice"></div></section>
 <section class="panel"><div class="title"><h2>Controller history</h2><span class="hint" id="best"></span></div><div id="passes" class="table"></div></section>
 <section class="panel"><div class="title"><h2>Section comparison</h2><span class="hint" id="sectionCount"></span></div><div id="validation" class="table"></div></section>
 <section class="panel frozen" hidden><div class="eyebrow">Independent benchmark</div><div class="title"><h2 id="benchmarkName">Frozen final comparison</h2><span class="hint" id="integrity"></span></div><div id="benchmark"></div></section>
@@ -252,6 +253,18 @@ const marks=r=>keys.map(k=>'<td><span class="'+(num(r.totals?.[k])&&r.totals[k]<
 const result=r=>typeof r.targetsMet==='boolean'?tag(r.targetsMet?'Pass':'Review',r.targetsMet?'ok':'wait'):fallback;
 function tables(p){
  const ps=passes(),pick=best(),hasLoss=ps.some(q=>num(q.trainingLoss)),validated=arr(state.validation);
+ const sound=p?.sound,prior=ps.find(row=>row.id===p?.parent)?.sound;
+ $('soundPanel').hidden=!sound;
+ if(sound){
+  $('soundPass').textContent='Pass '+p.id+' · '+(p===pick?'Selected':p.accepted?'Accepted':'Rolled back');
+  const rows=['lead','pad','bass','kick','snare','hats'].filter(k=>sound.ids[k]).map(k=>{
+   const changed=prior&&prior.ids[k]!==sound.ids[k];
+   return '<tr><td>'+k[0].toUpperCase()+k.slice(1)+'</td><td class="copy">'+safe(sound.names[k])+'</td><td class="copy">'+safe(prior?.names[k]||'—')+'</td><td>'+(changed?tag('Changed','purple'):prior?'Kept':'Initial')+'</td></tr>';
+  });
+  $('sounds').innerHTML=table(['Part','This pass','Parent sound','Change'],rows);
+  const count=arr(sound.skipped).length;
+  $('soundWarnings').textContent=count?'Unavailable sound combinations skipped before grading · '+count:'';
+ }
  const completed=validated.length>0&&(p===pick||!arr(p?.training).length);
  const vs=completed?validated:arr(p?.training);
  $('passCount').textContent=ps.length?ps.length+(ps.length===1?' pass':' passes'):'';

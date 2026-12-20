@@ -69,7 +69,8 @@ class Session:
     def score(self,i,change,parent=None):
         f=self.folder/'passes'/str(i)
         stream=self.live
-        stream.update('Grading',f'Pass {i} · {change}. Evaluating the full render and {len(self.train)} training passages.')
+        unit='passage' if len(self.train)==1 else 'passages'
+        stream.update('Grading',f'Pass {i} · {change}. Evaluating the full render and {len(self.train)} training {unit}.')
         jobs=self.queue(i,self.train)
         y,x=verified(f)
         r=self.scorer.grade(y,x)
@@ -85,8 +86,14 @@ class Session:
         row=dict(id=i,change=change,parent=parent,accepted=accepted,file=f'passes/{i}/render.wav',
                  spectrum=spectrum(y),**summarize(r),reason=reason,trainingLoss=cost,training=rows,
                  renderSha256=digest(f/'render.wav'))
+        extra={}
+        if 'soundBank' in load(self.folder/'native.json'):
+            from studio_loop import journal
+            row['sound']=journal(self.folder,i)
+            chosen=row if accepted else stream.data['passes'][parent-1]
+            extra['instruments']=chosen['sound']['names']
         dump(f/'record.json',row)
-        stream.update('Scored',f'Pass {i} · {reason}',passes=[*stream.data['passes'],row],selected=best)
+        stream.update('Scored',f'Pass {i} · {reason}',passes=[*stream.data['passes'],row],selected=best,**extra)
         print(r['totals'],[g['id'] for g in r['gates'] if not g['passed']],flush=True)
         return best
     def validate(self,selected):
