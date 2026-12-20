@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="246" viewBox="0 0 1200 246" role="img" aria-labelledby="title desc">
+  <title id="title">Back to Tracks</title>
+  <desc id="desc">A stereo waveform becomes a set of editable instrument tracks.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".25">
+      <stop stop-color="#11142b"/><stop offset="1" stop-color="#20244a"/>
+    </linearGradient>
+    <linearGradient id="wave" x2="1" y2="0">
+      <stop stop-color="#6e77df"/><stop offset=".5" stop-color="#aeafff"/><stop offset="1" stop-color="#e7e7ff"/>
+    </linearGradient>
+    <pattern id="bars" width="76" height="36" patternUnits="userSpaceOnUse">
+      <path d="M0 36V0H76M38 0V36" stroke="#fff" opacity=".11" fill="none"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="246" rx="22" fill="url(#bg)"/>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <text x="56" y="123" fill="#fbfbff" font-weight="700" letter-spacing="-2.6" font-size="70">Back to Tracks</text>
+    <text x="59" y="170" fill="#ccd0ec" font-size="25">From a stereo mix to editable parts</text>
+  </g>
+  <rect x="532" y="36" width="608" height="180" fill="url(#bars)"/>
+  <g stroke="url(#wave)" stroke-width="4" fill="none" stroke-linecap="round">
+    <path d="M537 124v-2 M544 127v-8 M551 132v-18 M558 139v-32 M565 143v-40 M572 131v-16
+      M579 135v-24 M586 143v-40 M593 156v-66 M600 179v-112 M607 170v-94 M614 157v-68
+      M621 169v-92 M628 154v-62 M635 144v-42 M642 134v-22 M649 141v-36 M656 149v-52
+      M663 160v-74 M670 186v-126 M677 195v-144 M684 174v-102 M691 153v-60 M698 147v-48
+      M705 159v-72 M712 169v-92 M719 151v-56 M726 141v-36 M733 148v-50 M740 159v-72
+      M747 173v-100 M754 163v-80 M761 153v-60 M768 137v-28 M775 144v-42 M782 149v-52 M789 134v-22"/>
+  </g>
+  <path d="M798 28V218" stroke="#fff" stroke-width="2"/>
+  <path d="M790 26H806L798 38Z" fill="#fff"/>
+  <g fill="none" stroke-width="10" stroke-linecap="round">
+    <path d="M813 88h25m15-18h34m18-16h48m17 16h15m17 18h20m16-18h35m14-16h46" stroke="#74eed5"/>
+    <path d="M813 108h64m-64 15h64m19-15h49m-49 15h49m18-24h64m-64 15h64m19-6h87m-87 15h87" stroke="#aeafff"/>
+    <path d="M813 154h32m20 0h9m23-12h48m18 12h33m21 0h10m18-12h33m16 0h39" stroke="#ffbf7a"/>
+    <path d="M813 188h7m31 0h7m31 0h7m31 0h7m31 0h7m12 0h7m12 0h7m31 0h7m31 0h7m31 0h7" stroke="#ff89a5"/>
+  </g>
+</svg>
