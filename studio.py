@@ -1,246 +1,214 @@
-"""Prepare a Back to Tracks studio. Standalone setup never starts a production pass."""
+"""Inventory this machine's studio without reading a song or choosing sounds."""
 import argparse
-import hashlib
-import os
+import json
 from pathlib import Path
+import re
+import subprocess
 from tempfile import TemporaryDirectory
 
-import numpy as np
-
-from common import SR, TARGETS, Status, digest, dump, executable, gain, load, require, rms, utc
-import production41
-from session import stage, transcribe, unstage
-from studio_catalog import discover
-from studio_plan import generated, prepare, requirements, targets, windows
-from studio_probe import audition
-from studio_selection import choose, context, evaluate_fx, listen, track, _metrics
+from common import digest, dump, executable, load, require, utc
+from studio_catalog import scan, studio_environment
 
 
 def options(argv=None):
     p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    p.add_argument('--out',type=Path,required=True,help='Empty private setup directory')
-    p.add_argument('--source',type=Path)
-    p.add_argument('--references',nargs='+',type=Path)
+    p.add_argument('--out',type=Path,required=True,help='Private inventory directory')
     p.add_argument('--library',type=Path,action='append',default=[],help='Local sample root. Repeat for extra roots.')
-    p.add_argument('--state',action='append',default=[],help='Optional trusted preset, e.g. vst3:Name=path.vstpreset')
+    p.add_argument('--state',action='append',default=[],help='Trusted preset, e.g. vst3:Name=path.vstpreset')
     p.add_argument('--wavelength',type=Path)
-    p.add_argument('--ffmpeg',type=Path)
-    p.add_argument('--bpm',type=float)
-    p.add_argument('--meter',type=int)
-    p.add_argument('--verify',action='store_true',help='Check an existing lock and replay its short tests only')
+    p.add_argument('--check-playback',action='store_true',help='Test supported entries with synthetic MIDI only')
+    p.add_argument('--verify',action='store_true',help='Check the saved inventory and recorded paths without rendering')
     a=p.parse_args(argv)
-    if a.verify:
-        if any([a.source,a.references,a.library,a.state,a.bpm is not None,a.meter is not None]):
-            p.error('Verification cannot change the setup')
-    else:
-        if a.source is None or len(a.references or []) not in (2,3):
-            p.error('Supply one source and two or three references')
-        if a.bpm is not None and not 30<=a.bpm<=300:p.error('Tempo must be between 30 and 300')
-        if a.meter is not None and not 2<=a.meter<=12:p.error('Meter must be between 2 and 12')
+    if a.verify and (a.library or a.state or a.check_playback):
+        p.error('Use a fresh scan to change inventory settings')
     return a
 
 
-def build_tracks(picks,notes):
-    """Build Wavelength tracks from selected states, effects and project faders."""
-    tracks=[]
-    for k,row in picks.items():
-        if not notes.get(k):
+def effects(wl,scratch,warnings):
+    """Use the local engine's list, labeling these as documented, not playback-tested."""
+    try:
+        raw=subprocess.run([str(wl),'docs','effects'],env=studio_environment(scratch),
+                           cwd=scratch,timeout=15,capture_output=True,check=True)
+        body=raw.stdout.decode('utf8','replace').partition('## Built-in effects')[2].split('\n## ')[0]
+        names=re.findall(r'^\|\s*\x60([\w-]+)\x60\s*\|',body,re.M)
+        if names:
+            return list(dict.fromkeys(names))
+    except (OSError,subprocess.SubprocessError):
+        pass
+    warnings.append('Built-in effects could not be listed by this Wavelength build.')
+    return []
+
+
+def kit_maps(catalog,wl,scratch):
+    """Capture each kit's real MIDI map without assuming standard drum assignments."""
+    for row in catalog['samples']:
+        if row['kind']!='kit' or not row.get('available'):
             continue
-        fx=[v for v in row['fx'] if v.get('type')!='duck' or notes.get(v['trigger'])]
-        current=track(k,row['sound'],notes[k],fx)
-        current['gain']=row['gainDb']
-        tracks.append(current)
-    return tracks
+        try:
+            result=subprocess.run([str(wl),'samples','--kit',row['path'],'--json'],
+                                  env=studio_environment(scratch),cwd=scratch,
+                                  timeout=20,capture_output=True,check=True)
+            data=json.loads(result.stdout)
+            require(isinstance(data.get('map'),list),'No key map returned')
+            row['keyMap']=data['map']
+        except (OSError,ValueError,subprocess.SubprocessError) as err:
+            catalog['warnings'].append(f"Kit map unavailable for {row['name']}: {err}")
 
 
-def template(cfg):
-    """Reusable Wavelength routing, intentionally empty of performance notes."""
-    return dict(tempo=cfg['tempo'],sampleRate=SR,timeSignature=[cfg['beatsPerBar'],4],
-                tracks=[dict(name=k,**row['sound'],gain=row['gainDb'],fx=row['fx'],notes=[])
-                        for k,row in cfg['roles'].items()],
-                master=dict(gain=cfg['masterTrimDb']))
+def probe_specs(catalog):
+    """A neutral test per supported entry, independent of style, song or ranking."""
+    for row in catalog['presets']:
+        yield 'preset',row,dict(plugin='builtin:synth',preset=row['name'])
+    for row in catalog['states']:
+        yield 'state',row,row['sound']
+    for row in catalog['samples']:
+        kind=row['kind']
+        if kind in ('kit','multisample','sfz') and row.get('path') and row.get('available',True):
+            yield kind,row,dict(plugin='builtin:sampler',sampler={kind:row['path']})
+    for row in catalog['plugins']:
+        if row.get('id')=='builtin:drums':
+            yield 'drums',row,dict(plugin='builtin:drums')
 
 
-def key_checks(wl,scratch,picks,needs):
-    """Check playability after selection without playing any reserved phrase.
-
-    A fresh stem per key and velocity prevents a ringing neighbour from hiding a hole.
-    This is a safety check only and never contributes to the selection distances.
-    """
-    coverage={}
-    for k,row in picks.items():
-        checks=[(key,vel) for key in needs[k]['requiredKeys'] for vel in (.40,.85)]
-        failed={}
-        for i in range(0,len(checks),16):
-            tracks=[track(f'{k}_{key}_{round(vel*100)}',row['sound'],
-                          [dict(key=key,beat=0,vel=vel,dur=.8)]) for key,vel in checks[i:i+16]]
-            audio,errors,_=audition(wl,scratch,120,.6,tracks)
-            for t in tracks:
-                name=t['name']
-                if name not in audio or rms(audio[name])<1.e-7:
-                    failed[name]=errors.get(name,'Silent key')
-        coverage[k]=dict(tested=len(checks),failed=failed)
-    return coverage
-
-
-def check_setup(wl,scratch,clips,picks,goals):
-    """Reopen the chosen sounds as an ensemble on each audition. No looping or writing a mix."""
-    reports=[]
-    for c,ref in zip(clips,_metrics(clips)):
-        tracks=build_tracks(picks,c['notes'])
-        if not tracks:
-            continue
-        audio,failed,warnings=audition(wl,scratch,c['bpm'],c['info']['seconds'],tracks)
-        item=dict(section=c['info']['section'],seconds=c['info']['seconds'],failed=failed,
-                  warnings={k:v for k,v in warnings.items() if v},hashes={})
-        for k,x in audio.items():
-            item['hashes'][k]=hashlib.sha256(x.astype('<f4').tobytes()).hexdigest()
-        if audio and not failed:
-            mix=sum(x*gain(picks[k]['gainDb']) for k,x in audio.items())
-            require(np.isfinite(mix).all() and rms(mix)>1e-8,'Invalid ensemble preview')
-            item.update(context=context(mix,ref,goals),profile=production41.profile(mix,SR,goals['span']),
-                        peakDb=round(20*np.log10(float(abs(mix).max())),4))
-        reports.append(item)
-    return reports
+def check_playback(catalog,wl,scratch):
+    """Test whether a short MIDI signal produces any non-silent output."""
+    from studio_probe import audition
+    specs=list(probe_specs(catalog))
+    for start in range(0,len(specs),16):
+        tracks=[]
+        batch=specs[start:start+16]
+        for i,(kind,row,sound) in enumerate(batch):
+            keys=(36,38,42,46) if kind in ('kit','drums') else (36,48,60,72)
+            notes=[dict(key=k,beat=j*.5,vel=.75,dur=.4) for j,k in enumerate(keys)]
+            tracks.append(dict(name=f'check{i}',gain=-24,notes=notes,**sound))
+        audio,failures,warnings=audition(wl,scratch,120,1.15,tracks)
+        for track,(_,row,_) in zip(tracks,batch):
+            k=track['name']
+            result=dict(sounded=k in audio,keys=[n['key'] for n in track['notes']],
+                        warnings=warnings.get(k,[]))
+            if k not in audio:
+                result['detail']=failures.get(k,'No audio for test notes')
+            row['playback']=result
 
 
-def configure(folder,wl,source,plan,catalog,goals,scratch,live):
-    live.update('Setup','Separating non-reserved excerpts and building sound requirements.')
-    spans=windows(plan,source)
-    clips=[prepare(plan,source,w) for w in spans]
-    needs=requirements(plan,clips)
-    built=generated(folder,plan,source)
-    bank={k:list(catalog['candidates'][k])+([built[k]] if k in built else []) for k in needs}
-    dump(folder/'bank.json',bank)
-    def say(detail):
-        live.update('Audition',detail)
-    results=listen(folder,wl,scratch,bank,clips,say)
-    say('Comparing shortlisted kick and bass pairs at matched stem levels.')
-    picks,pairs=choose(bank,results,clips,scratch,goals)
-    dump(folder/'pairs.json',pairs)
-    changes=evaluate_fx(wl,scratch,clips,picks,goals,say)
-    dump(folder/'effects.json',changes)
-    live.update('Setup','Checking individual MIDI keys at soft and strong velocities.')
-    coverage=key_checks(wl,scratch,picks,needs)
-    live.update('Setup','Checking that the selected instruments reopen and play together.')
-    checks=check_setup(wl,scratch,clips,picks,goals)
-    # One shared trim protects the bus without moving any relative instrument levels.
-    peak=max((q['peakDb'] for q in checks if 'peakDb' in q),default=-6.)
-    trim=min(0.,-3.-peak)
-    problems=[f'{k}: no usable candidate in training passages' for k in needs if k not in picks]
-    problems.extend(f'{k}: missing playback on {", ".join(v["failed"])}'
-                    for k,v in coverage.items() if v['failed'])
-    if not checks or any(r['failed'] for r in checks):
-        problems.append('One or more ensemble tests failed')
-    counts={k:dict(tried=len(v),usable=sum('loss' in r for r in v)) for k,v in results.items()}
-    return dict(version=1,mode='setup-only',ready=not problems,issues=problems,
-        tempo=plan['bpm'],beatsPerBar=plan['beats_per_bar'],duration=len(source)/SR,
-        windows=spans,requirements=needs,roles=picks,counts=counts,masterTrimDb=round(trim,4),
-        routes=dict(lead='lead',pad='pad',bass='bass',kick='drums',snare='drums',hats='hats'),
-        ensemble=checks,coverage=coverage,targets=goals,proposedLevelLufs=goals['targetLufs'],
-        engine=str(wl),engineHash=digest(wl),passCount=0)
+def safe(value):
+    return str(value).replace('\n',' ').replace('\r',' ').replace('|',r'\|').replace('<','&lt;').replace('>','&gt;')
 
 
-def lock(folder,config,catalog):
-    from studio_assets import pins
-    assets=pins(config['roles'],catalog)
-    files=['inputs.json','plan.json','catalog.json','targets.json','bank.json','auditions.json',
-           'effects.json','pairs.json','studio.json','studio-template.json']
-    dump(folder/'studio.lock.json',dict(created=utc(),assets=assets,files={f:digest(folder/f) for f in files}))
+def report(folder,c):
+    counts=c['counts']
+    rows=[row for group in ('plugins','presets','samples','states') for row in c[group]]
+    checks=[row for row in rows if 'playback' in row]
+    ok=sum(r['playback']['sounded'] for r in checks)
+    lines=['# Studio inventory','',f"**{counts['audio']:,} audio files** · {counts['sampleEntries']} library entries · "
+           f"{len(c['presets'])} synth presets · {len(c['builtinEffects'])} documented effects",'',
+           'This inventory has no song, instrument assignments, kit choice or mix settings.','']
+    if checks:
+        lines+=[f'**{ok} of {len(checks)} playback checks produced audio.** A check uses four synthetic MIDI notes. '
+                'A silent result can mean the notes were outside the playable range. '
+                'The check does not establish full keyboard coverage or sound quality.','']
+    else:
+        lines+=['Discovery only. Playback was not tested.','']
+    lines+=['## Wavelength plug-ins','','| Name | Format | Version | Status |','|---|---|---|---|']
+    for p in c['plugins']:
+        status='Blocked' if p.get('blocked') else 'Listed'
+        lines.append(f"| {safe(p['name'])} | {safe(p['format'])} | {safe(p.get('version',''))} | {status} |")
+    lines+=['','## Sample libraries','']
+    for root in c['roots']:
+        lines.append('- '+safe(root))
+    lines+=['','| Entry type | Listed | Produced audio | With warnings |','|---|---:|---:|---:|']
+    def count(label,items):
+        tested=[i['playback'] for i in items if 'playback' in i]
+        worked=sum(i['sounded'] for i in tested)
+        results=f"{worked} / {len(tested)}" if tested else 'Untested'
+        lines.append(f"| {safe(label)} | {len(items)} | {results} | {sum(bool(i['warnings']) for i in tested) if tested else '—'} |")
+    for kind in sorted(set(r['kind'] for r in c['samples'])):
+        count(kind,[r for r in c['samples'] if r['kind']==kind])
+    count('Synth presets',c['presets'])
+    count('Saved plug-in states',c['states'])
+    count('Built-in drums',[p for p in c['plugins'] if p.get('id')=='builtin:drums'])
+    if any(row.get('keyMap') for row in c['samples']):
+        lines+=['','The local catalog includes the filename and MIDI assignment for each mapped kit sample. '
+                   'A kit can produce audio while missing individual drum keys.']
+    for name,items in [('Kit folders',[r for r in c['samples'] if r['kind']=='kit']),
+                       ('Saved plug-in states',c['states']),('Synth presets',c['presets'])]:
+        if items:
+            lines+=['',f"**{name}** · "+', '.join(safe(r['name']) for r in items)]
+    if c['builtinEffects']:
+        lines+=['','## Built-in effects','','Reported by the installed engine. Effect processing was not tested.',
+                '',', '.join(c['builtinEffects'])]
+    issues=list(dict.fromkeys(c['scanErrors']+c['warnings']))
+    if issues or any(not r['playback']['sounded'] or r['playback']['warnings'] for r in checks):
+        lines+=['','## Limitations and playback details','']
+        lines+=['- '+safe(q) for q in issues]
+        for r in checks:
+            p=r['playback']
+            if not p['sounded'] or p['warnings']:
+                detail=p.get('detail','Audio with warnings')
+                lines.append(f"- {safe(r['name'])} · {safe(detail)}"+" "+safe(' '.join(p['warnings'])[:180]))
+    lines+=['','[Full local catalog](catalog.json) · Individual sample files are indexed by path. '
+            'Keep this folder private. Rescan after changing plug-ins or libraries.']
+    (folder/'Inventory.md').write_text('\n'.join(lines)+'\n',encoding='utf8')
 
 
-def load_studio(folder,wl=None):
-    """Return the private instrument map only if its inputs, assets and targets still match."""
-    from studio_assets import pins
-    folder=Path(folder).resolve()
-    saved=load(folder/'studio.lock.json')
-    mandatory={'inputs.json','plan.json','targets.json','studio.json','catalog.json','bank.json',
-               'auditions.json','effects.json','pairs.json','studio-template.json'}
-    require(set(saved['files'])==mandatory,'Incomplete studio lock')
-    for name,h in saved['files'].items():
-        require(digest(folder/name)==h,'Studio file changed: '+name)
-    cfg=load(folder/'studio.json')
-    require(cfg['mode']=='setup-only' and cfg['version']==1,'Unknown setup format')
-    require(cfg['targets']==load(folder/'targets.json') and cfg['targets']['scores']==TARGETS,'Changed targets')
-    require(cfg['engineHash']==digest(wl or cfg['engine']),'Wavelength binary changed')
-    require(template(cfg)==load(folder/'studio-template.json'),'Changed template')
-    require(pins(cfg['roles'],load(folder/'catalog.json'))==saved['assets'],'Studio assets changed')
-    for item in load(folder/'inputs.json')['files']:
-        file=(folder/item['file']).resolve()
-        require(file.is_relative_to(folder) and digest(file)==item['sha256'],'Input changed')
-    return cfg
-
-
-def make_job(folder,notes,wl=None):
-    """Attach caller-supplied Wavelength notes to a checked setup, without rendering."""
-    cfg=load_studio(folder,wl)
-    require(cfg['ready'],'Setup still has unresolved roles')
-    require(not set(notes).difference(cfg['roles']),'Part is missing from this studio')
-    job=template(cfg)
-    job['tracks']=build_tracks(cfg['roles'],notes)
-    require(job['tracks'],'Supply at least one active part')
-    return job
+def locations(c):
+    for row in c['files']:
+        yield Path(row['path'])
+    for row in c['states']:
+        yield Path(row['sound']['state'])
+    for row in c['plugins']:
+        if row.get('bundle') and row.get('format')!='builtin':
+            yield Path(row['bundle'])
+    for row in c['samples']:
+        if row.get('available',True) and row.get('path'):
+            yield Path(row['path'])
 
 
 def verify(folder,wl=None):
-    cfg=load_studio(folder,wl)
-    require(cfg['ready'],'Setup still has unresolved roles')
-    source,_,_=unstage(folder)
-    plan=load(folder/'plan.json')
-    require(windows(plan,source)==cfg['windows'],'Passage selection changed')
-    clips=[prepare(plan,source,w) for w in cfg['windows']]
-    with TemporaryDirectory(dir=folder) as scratch:
-        coverage=key_checks(wl or cfg['engine'],Path(scratch),cfg['roles'],cfg['requirements'])
-        require(coverage==cfg['coverage'],'Instrument key coverage changed')
-        fresh=check_setup(wl or cfg['engine'],Path(scratch),clips,cfg['roles'],cfg['targets'])
-    require([q['hashes'] for q in fresh]==[q['hashes'] for q in cfg['ensemble']] and
-            all(not q['failed'] for q in fresh),'One or more probe stems changed')
-    print('Verified: input hashes, assets, settings, targets, key coverage and identical ensemble stems.',flush=True)
-    return cfg
+    """Check the saved machine snapshot. A fresh scan is needed to discover additions."""
+    folder=Path(folder)
+    status=load(folder/'status.json')
+    require(status.get('mode')=='inventory' and status['finished'],'Incomplete inventory')
+    require(digest(folder/'catalog.json')==status['catalogHash'],'Inventory changed')
+    c=load(folder/'catalog.json')
+    require(digest(wl or c['engine'])==c['engineHash'],'Wavelength binary changed')
+    for path in locations(c):
+        require(path.exists(),f'Inventory path missing: {path}')
+    print('Verified the catalog, Wavelength binary and listed local paths.')
+    return c
 
 
 def main(a):
     folder=a.out.resolve()
     if a.verify:
         return verify(folder,a.wavelength)
-    require(not folder.exists() or not any(folder.iterdir()),'Choose an empty studio directory')
+    require(not folder.exists() or not any(folder.iterdir()),'Choose an empty inventory directory')
     wl=executable('wavelength',a.wavelength)
     folder.mkdir(parents=True,exist_ok=True)
-    live=Status(folder,a.source.stem)
-    live.update('Setup','Preparing project. Production disabled.',mode='setup-only')
+    status=dict(mode='inventory',finished=False,ready=False,started=utc(),passes=[])
+    dump(folder/'status.json',status)
     try:
-        manifest=stage(folder,a.source,a.references,a.ffmpeg,a.bpm,a.meter)
-        plan=transcribe(folder)
-        source,pros,_=unstage(folder)
-        live=Status(folder)
-        live.update('Setup','Measuring mix reference ranges and freezing targets.')
-        goals=targets(pros,plan,manifest)
-        del pros
-        dump(folder/'targets.json',goals)
-        with TemporaryDirectory(dir=folder) as temp:
-            scratch=Path(temp)
-            live.update('Setup','Scanning local instruments and trusted sample folders.')
-            catalog=discover(wl,a.library,a.state,scratch)
-            dump(folder/'catalog.json',catalog)
-            cfg=configure(folder,wl,source,plan,catalog,goals,scratch,live)
-        dump(folder/'studio.json',cfg)
-        dump(folder/'studio-template.json',template(cfg))
-        lock(folder,cfg,catalog)
-        load_studio(folder,wl)
-        from studio_report import report
-        report(folder)
-        live.update('Setup complete' if cfg['ready'] else 'Setup incomplete',
-                    'Stopped before production. No passes created.',finished=True,ready=cfg['ready'],
-                    instruments={k:v['name'] for k,v in cfg['roles'].items()})
-        print(folder/'studio.json')
-        return cfg
+        with TemporaryDirectory(dir=folder) as root:
+            scratch=Path(root)
+            print('Indexing instruments, presets, effects and library files.',flush=True)
+            c=scan(wl,a.library,a.state,scratch)
+            kit_maps(c,wl,scratch)
+            c.update(version=1,mode='inventory',engine=str(wl),engineHash=digest(wl),
+                     builtinEffects=effects(wl,scratch,c['warnings']),ready=not c['scanErrors'])
+            if a.check_playback:
+                print('Checking playback with synthetic MIDI.',flush=True)
+                check_playback(c,wl,scratch)
+        dump(folder/'catalog.json',c)
+        report(folder,c)
+        status.update(finished=True,ready=c['ready'],catalogHash=digest(folder/'catalog.json'))
+        dump(folder/'status.json',status)
+        print(folder/'Inventory.md')
+        return c
     except (Exception,KeyboardInterrupt) as exc:
-        Status(folder).update('Setup interrupted',str(exc) or 'Interrupted',ready=False)
+        dump(folder/'status.json',dict(status,finished=False,ready=False,error=str(exc) or 'Interrupted'))
         raise
 
 
 if __name__=='__main__':
-    for key in ('OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS'):
-        os.environ.setdefault(key,'1')
     if not main(options())['ready']:
         raise SystemExit(2)

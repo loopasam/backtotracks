@@ -10,7 +10,8 @@ from unittest.mock import patch
 import numpy as np
 
 import reproduce
-import studio
+import studio as inventory
+import studio_auditions as studio
 import studio_plan as plan
 from studio_report import observations
 from common import SR, TARGETS, Status, digest, dump, load
@@ -114,12 +115,12 @@ class SetupOnly(unittest.TestCase):
         tmp=TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.folder=Path(tmp.name).resolve()
-        self.args=['--out',str(self.folder),'--source','song','--references','a','b']
+        self.args=['--out',str(self.folder)]
 
     def test_cli_exits_after_setup(self):
         for ready in (True,False):
             with patch.object(sys,'argv',['reproduce.py','--setup-only',*self.args]), \
-                    patch.object(studio,'main',return_value=dict(ready=ready)) as run, \
+                    patch.object(inventory,'main',return_value=dict(ready=ready)) as run, \
                     patch('mix.native',side_effect=AssertionError('production reached')), \
                     self.assertRaises(SystemExit) as err:
                 runpy.run_module('reproduce',run_name='__main__')
@@ -129,10 +130,11 @@ class SetupOnly(unittest.TestCase):
     def test_rejects_pass_controls_invalid_inputs_and_verify_overrides(self):
         with redirect_stderr(io.StringIO()):
             for args in (self.args+['--max-passes','1'],self.args+['--resume'],
-                         self.args+['--verify'], self.args[:-1], self.args+['c','d'],
+                         self.args+['--verify','--check-playback'], self.args+['--source','a'],
+                         self.args+['--references','a','b'], self.args+['--verify','--library','x'],
                          self.args+['--meter','0'],self.args+['--bpm','nan']):
                 with self.subTest(args=args), self.assertRaises(SystemExit):
-                    studio.options(args)
+                    inventory.options(args)
 
     def test_setup_never_resumes_as_production(self):
         dump(self.folder/'inputs.json',{})
@@ -143,18 +145,18 @@ class SetupOnly(unittest.TestCase):
 
     def test_refuses_to_overwrite(self):
         dump(self.folder/'marker.json',{})
-        with self.assertRaisesRegex(ValueError,'empty studio'):
-            studio.main(studio.options(self.args))
+        with self.assertRaisesRegex(ValueError,'empty inventory'):
+            inventory.main(inventory.options(self.args))
         self.assertEqual(load(self.folder/'marker.json'),{})
 
     def test_failure_preserves_setup_status_without_pass(self):
-        with patch.object(studio,'stage',side_effect=ValueError('bad input')), \
-                patch.object(studio,'executable',return_value='placeholder'), \
+        with patch.object(inventory,'scan',side_effect=ValueError('bad input')), \
+                patch.object(inventory,'executable',return_value='placeholder'), \
                 self.assertRaisesRegex(ValueError,'bad input'):
-            studio.main(studio.options(self.args))
+            inventory.main(inventory.options(self.args))
         s=Status(self.folder).data
-        self.assertEqual((s['mode'],s['phase'],s['passes'],s['ready']),
-                         ('setup-only','Setup interrupted',[],False))
+        self.assertEqual((s['mode'],s['error'],s['passes'],s['ready']),
+                         ('inventory','bad input',[],False))
 
     def test_silent_strong_key_is_detected_separately(self):
         def test_keys(wl,path,bpm,duration,tracks):

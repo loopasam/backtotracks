@@ -4,6 +4,7 @@ The caller owns the scratch directory. Returned paths are local and should
 stay with the project that uses them, outside the public repository.
 """
 from collections import Counter, defaultdict
+from copy import deepcopy
 from pathlib import Path
 import json
 import os
@@ -62,9 +63,8 @@ def _roots(values, warnings):
 
 
 def _inventory(roots, scratch, warnings):
-    """Read filenames only. Never traverse links or treat a loop as a hit."""
-    totals = Counter()
-    hits = {role: defaultdict(list) for role in KEYS}
+    """List every recognized file. Optional drum labels only describe filenames."""
+    files = []
     seen = set()
     for root in sorted(roots, key=lambda p: (len(p.parts), str(p))):
         if any(root.is_relative_to(p) for p in seen):
@@ -80,7 +80,8 @@ def _inventory(roots, scratch, warnings):
                 suffix = path.suffix.casefold()
                 if suffix not in AUDIO | OTHER or name.startswith(".") or path.is_symlink():
                     continue
-                totals[suffix] += 1
+                row = dict(path=str(path))
+                files.append(row)
                 if suffix not in AUDIO:
                     continue
                 text = _words(path.stem)
@@ -100,8 +101,8 @@ def _inventory(roots, scratch, warnings):
                     family = "clap" if kind.startswith(("clap", "cp")) else "snare"
                 else:
                     family = "kick"
-                hits[role][family, base].append(path)
-    return dict(totals), hits
+                row.update(role=role, family=family)
+    return files
 
 
 def _percussion(items, key):
@@ -197,9 +198,10 @@ def studio_environment(cache: Path):
     return env
 
 
-def discover(wl: Path, roots: list[Path], states: list[str], scratch: Path):
-    """Inventory Wavelength and propose role-specific candidates without rendering."""
+def scan(wl: Path, roots: list[Path], states: list[str], scratch: Path):
+    """Return the full local inventory without selecting or auditioning sounds."""
     warnings = []
+    errors = []
     roots = _roots(roots, warnings)
     scratch = Path(scratch).resolve()
     cache = scratch/"catalog"
@@ -211,45 +213,70 @@ def discover(wl: Path, roots: list[Path], states: list[str], scratch: Path):
             done = subprocess.run([str(Path(wl).resolve()), *args, "--json"], cwd=cache,
                                   env=env, capture_output=True, timeout=90, check=True)
             data = json.loads(done.stdout)
+            if not isinstance(data, dict):
+                raise ValueError("Expected a JSON object")
             if not data.get("ok"):
                 raise ValueError(str(data.get("error", "Unsuccessful scan")))
-            warnings.extend(map(str, data.get("warnings", [])))
-            return data[args[0]]
+            rows = data[args[0]]
+            if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+                raise ValueError("Expected a list of records")
+            warnings.extend(map(str, data.get("warnings") or []))
+            return rows
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-            warnings.append(f"{args[0]} scan failed: {exc}")
+            errors.append(f"{args[0]} scan failed: {exc}")
+            warnings.append(errors[-1])
             return []
 
     plugins = query("plugins", "--rescan")
     presets = query("presets", "builtin:synth")
     samples = query("samples")
-    formats, hits = _inventory(roots, scratch, warnings)
+    for row in samples:
+        if row.get("path"):
+            path = Path(row["path"]).resolve()
+            row.update(path=str(path), available=path.exists() and not path.is_relative_to(scratch))
+    files = _inventory(roots, scratch, warnings)
     patches = _states(states, plugins, warnings)
+    formats = Counter(Path(row["path"]).suffix.casefold() for row in files)
+    percussion = Counter(row["role"] for row in files if "role" in row)
+    counts = dict(audio=sum(formats[ext] for ext in AUDIO), filesByExtension=dict(formats),
+                  sampleEntries=len(samples), indexedKinds=dict(Counter(x["kind"] for x in samples)),
+                  builtinPresets=len(presets), plugins=len(plugins), states=len(patches),
+                  percussionFiles={k:percussion[k] for k in KEYS})
+    if formats.get(".nki"):
+        warnings.append("NKI maps require a compatible player and saved state.")
+    return dict(roots=list(map(str, roots)), plugins=plugins, presets=presets, samples=samples,
+                states=patches, files=files, counts=counts, warnings=warnings, scanErrors=errors)
+
+
+def shortlist(catalog):
+    """Build bounded candidate lists from a saved inventory without accessing the machine."""
+    hits = {role: defaultdict(list) for role in KEYS}
+    for row in catalog["files"]:
+        if "role" in row:
+            path = Path(row["path"])
+            hits[row["role"]][row["family"], path.parent].append(path)
     bank_types = defaultdict(list)
-    for row in sorted(samples, key=lambda x: x["name"].casefold()):
+    for row in sorted(catalog["samples"], key=lambda x: x["name"].casefold()):
         kind = row["kind"]
-        if kind not in ("multisample", "sfz") or not row.get("path"):
-            continue
-        path = Path(row["path"]).resolve()
-        if path.exists() and not path.is_relative_to(scratch):
-            bank_types[kind].append(dict(row, path=str(path)))
+        if kind in ("multisample", "sfz") and row.get("available"):
+            bank_types[kind].append(row)
 
     candidates = {}
     for role in PITCHED:
         # Prioritize an explicit patch, then audition at least one sound from
         # each available source before giving more slots to the synthesizer.
-        synth = _patches(presets, role)
-        streams = [patches[:2], synth, _banks(bank_types["multisample"], role),
+        synth = _patches(catalog["presets"], role)
+        streams = [deepcopy(catalog["states"][:2]), synth, _banks(bank_types["multisample"], role),
                    synth, _banks(bank_types["sfz"], role), synth]
         candidates[role] = _bound(_round_robin(streams))
     for role, key in KEYS.items():
         drum = dict(name="Built-in "+role, kind="drums", sound={"plugin":"builtin:drums"})
         candidates[role] = _bound(_round_robin([[drum], _percussion(hits[role], key)]))
 
-    counts = dict(audio=sum(formats.get(ext, 0) for ext in AUDIO), filesByExtension=formats,
-                  sampleEntries=len(samples), indexedKinds=dict(Counter(x["kind"] for x in samples)),
-                  builtinPresets=len(presets), plugins=len(plugins), states=len(patches),
-                  percussionFiles={k:sum(map(len, v.values())) for k,v in hits.items()})
-    if formats.get(".nki"):
-        warnings.append("NKI maps require a compatible player and saved state. Excluded from raw playback.")
-    return dict(roots=list(map(str, roots)), candidates=candidates, plugins=plugins,
-                counts=counts, warnings=warnings)
+    return candidates
+
+
+def discover(wl: Path, roots: list[Path], states: list[str], scratch: Path):
+    """Compatibility wrapper for callers requesting both inventory and candidates."""
+    catalog = scan(wl, roots, states, scratch)
+    return dict(catalog, candidates=shortlist(catalog))

@@ -18,7 +18,7 @@ python -m pip install -r requirements.txt
 
 Choose three different recordings. The **source** supplies the melody, timing, phrasing and arrangement. The **references** define a range for production qualities such as tonal balance, bass distribution and loudness. Pick tracks with a similar style and instrumentation. They do not need to share a key or tempo.
 
-To choose instruments and stop before producing a take, start with [Studio setup](#studio-setup). The following command starts the full production workflow.
+To check what's available on this machine, start with [Studio setup](#studio-setup). The following command starts the full production workflow.
 
 ```sh
 python reproduce.py --source song.wav --references mix-a.wav mix-b.wav --out runs/first --port 8800
@@ -32,16 +32,18 @@ Open [the live dashboard](http://127.0.0.1:8800/) while the command runs. Listen
 
 ## Studio setup
 
-Use a fresh, private directory. The setup command transcribes the song, measures the professional references and auditions short parts in Wavelength. It stops before the first production pass.
+Setup is a reusable inventory for the machine. It needs no song or reference tracks. Use a fresh, private directory.
 
 ```sh
-python reproduce.py --setup-only --source song.wav --references mix-a.wav mix-b.wav mix-c.wav --library "samples" --out runs/setup
+python reproduce.py --setup-only --library "samples" --out runs/setup
 python studio.py --verify --out runs/setup
 ```
 
-- **Choose the available sounds.** Repeat `--library` for more sample roots. Setup also reads `WAVELENGTH_SAMPLES_PATH`. Optional `--state "vst3:Instrument=patch.vstpreset"` adds a trusted local instrument state. Use only plug-ins and samples you trust. With no external libraries, setup can use built-in and locally synthesized sounds.
-- **Inspect the decision.** Open `Studio.md` for the chosen sounds, alternatives, levels, effects, reference ranges and gaps. The empty `studio-template.json` contains Wavelength tracks, routing and fader settings. The performance map stays separate. [Read the selection method and handoff](docs/studio.md).
-- **Check repeatability.** Verification checks files, runs individual key tests and replays the short ensemble probes. A setup directory cannot be resumed as a production run. The existing full production command still designs its own sounds.
+- Repeat `--library` for more sample roots. Setup also reads `WAVELENGTH_SAMPLES_PATH`. Add trusted states with `--state "vst3:Instrument=patch.vstpreset"`.
+- Add `--check-playback` to the scan for short synthetic MIDI checks. Discovery alone does not render audio.
+- Open `Inventory.md` for coverage and warnings. `catalog.json` keeps the full file index, sample banks, kit maps, plug-ins, presets and documented effects. Setup chooses no sounds or mix settings.
+
+[Inventory checks and the production boundary](docs/studio.md)
 
 ## Outputs
 

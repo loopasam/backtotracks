@@ -9,7 +9,7 @@ from mix import native
 
 def options(argv=None):
     a=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    a.epilog="For instrument selection without production, use python studio.py --help or pass --setup-only."
+    a.epilog="For a studio inventory, use python studio.py --help or pass --setup-only."
     a.add_argument('--source',type=Path,help='Song to reconstruct')
     a.add_argument('--references',nargs='+',type=Path,help='Two or three mix references')
     a.add_argument('--out',required=True,type=Path,help='New output directory')
@@ -35,8 +35,10 @@ def options(argv=None):
 def main(p):
     folder=p.out.resolve()
     if p.resume:
+        if (folder/'status.json').is_file():
+            require(Status(folder).data.get('mode') not in ('inventory','setup-only','sound-proposal'),
+                    'Setup directories cannot be resumed as production runs.')
         require((folder/'inputs.json').is_file() and (folder/'status.json').is_file(),'No complete input snapshot')
-        require(Status(folder).data.get('mode')!='setup-only','Setup directories cannot be resumed as production runs.')
         require(not Status(folder).data['finished'],'Finished runs are immutable. Use a new output directory.')
         unstage(folder)
     else:
