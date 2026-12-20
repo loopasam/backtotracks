@@ -65,3 +65,5 @@ interrupted-*/
 *.part
 *.csv
 Results.md
+Studio.md
+!docs/studio.md

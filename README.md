@@ -2,7 +2,7 @@
 
 **Back to Tracks** rebuilds an instrumental recording as an editable [Wavelength](https://wavelength.run/) project. Give it one song and two or three mix references. It transcribes the parts, synthesizes instruments, renders a new performance and compares successive mixes locally.
 
-[Quick start](#quick-start) · [Outputs](#outputs) · [How scoring works](#how-scoring-works) · [Tests](#tests)
+[Quick start](#quick-start) · [Studio setup](#studio-setup) · [Outputs](#outputs) · [How scoring works](#how-scoring-works) · [Tests](#tests)
 
 > **Experimental.** Start with a short instrumental that has a steady pulse and distinct parts. The system estimates a new arrangement from the recording. It cannot recover the original studio session or recreate vocals.
 
@@ -18,6 +18,8 @@ python -m pip install -r requirements.txt
 
 Choose three different recordings. The **source** supplies the melody, timing, phrasing and arrangement. The **references** define a range for production qualities such as tonal balance, bass distribution and loudness. Pick tracks with a similar style and instrumentation. They do not need to share a key or tempo.
 
+To choose instruments and stop before producing a take, start with [Studio setup](#studio-setup). The following command starts the full production workflow.
+
 ```sh
 python reproduce.py --source song.wav --references mix-a.wav mix-b.wav --out runs/first --port 8800
 ```
@@ -27,6 +29,19 @@ Open [the live dashboard](http://127.0.0.1:8800/) while the command runs. Listen
 - **Audio inputs** must be at least four seconds long. The reader supports mono and stereo 48 kHz PCM WAV files at 16, 24 or 32 bits. Install [FFmpeg](https://ffmpeg.org/download.html) for other sample rates or formats. Use `FFMPEG_EXE` if it is outside PATH.
 - **On Windows**, `.\run.ps1` accepts the same arguments as `python reproduce.py`. Set `REPRO_PYTHON` to select a specific Python executable.
 - **For a quick check**, add `--max-passes 1` to render and grade the initial take. Use a fresh output directory for each experiment.
+
+## Studio setup
+
+Use a fresh, private directory. The setup command transcribes the song, measures the professional references and auditions short parts in Wavelength. It stops before the first production pass.
+
+```sh
+python reproduce.py --setup-only --source song.wav --references mix-a.wav mix-b.wav mix-c.wav --library "samples" --out runs/setup
+python studio.py --verify --out runs/setup
+```
+
+- **Choose the available sounds.** Repeat `--library` for more sample roots. Setup also reads `WAVELENGTH_SAMPLES_PATH`. Optional `--state "vst3:Instrument=patch.vstpreset"` adds a trusted local instrument state. Use only plug-ins and samples you trust. With no external libraries, setup can use built-in and locally synthesized sounds.
+- **Inspect the decision.** Open `Studio.md` for the chosen sounds, alternatives, levels, effects, reference ranges and gaps. The empty `studio-template.json` contains Wavelength tracks, routing and fader settings. The performance map stays separate. [Read the selection method and handoff](docs/studio.md).
+- **Check repeatability.** Verification checks files, runs individual key tests and replays the short ensemble probes. A setup directory cannot be resumed as a production run. The existing full production command still designs its own sounds.
 
 ## Outputs
 
@@ -80,7 +95,7 @@ The grader evaluates up to **36 measures and 10 quality gates**. It chooses pass
 python -m unittest discover -s . -p "test_*.py" -v
 ```
 
-Tests synthesize their own signals. Two native integration tests require Wavelength and are skipped if the CLI is unavailable. The full suite has been exercised on Windows with Python 3.12, NumPy 2.3.5 and Wavelength 0.6.0.
+Tests synthesize their own signals. Native integration tests require Wavelength and are skipped if the CLI is unavailable. The full suite has been exercised on Windows with Python 3.12, NumPy 2.3.5 and Wavelength 0.6.0.
 
 ## Local files and privacy
 

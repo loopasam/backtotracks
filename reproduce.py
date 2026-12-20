@@ -6,10 +6,10 @@ import argparse
 from common import *
 from session import stage,transcribe,unstage
 from mix import native
-from tuning import tune
 
 def options(argv=None):
-    a=argparse.ArgumentParser(description=__doc__)
+    a=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    a.epilog="For instrument selection without production, use python studio.py --help or pass --setup-only."
     a.add_argument('--source',type=Path,help='Song to reconstruct')
     a.add_argument('--references',nargs='+',type=Path,help='Two or three mix references')
     a.add_argument('--out',required=True,type=Path,help='New output directory')
@@ -36,6 +36,7 @@ def main(p):
     folder=p.out.resolve()
     if p.resume:
         require((folder/'inputs.json').is_file() and (folder/'status.json').is_file(),'No complete input snapshot')
+        require(Status(folder).data.get('mode')!='setup-only','Setup directories cannot be resumed as production runs.')
         require(not Status(folder).data['finished'],'Finished runs are immutable. Use a new output directory.')
         unstage(folder)
     else:
@@ -63,6 +64,7 @@ def main(p):
             native(folder,wl)
         if (folder/'selection.json').is_file():
             p.max_passes=len(Status(folder).data['passes'])
+        from tuning import tune
         selected=tune(folder,p.max_passes,p.workers)
         print('Selected pass',selected,folder/'master.wav',flush=True)
     except (Exception,KeyboardInterrupt) as exc:
@@ -74,4 +76,8 @@ def main(p):
             server.server_close()
 
 if __name__=='__main__':
+    if '--setup-only' in sys.argv[1:]:
+        import studio
+        settings=studio.options([v for v in sys.argv[1:] if v!='--setup-only'])
+        raise SystemExit(0 if studio.main(settings)['ready'] else 2)
     main(options())
