@@ -68,36 +68,58 @@ def render(folder,i,s,parent,cfg):
     out=correct(x,g.source,g.plan,goals,cfg,g._parts if cfg.get('roles') else None)
     print_stems(folder/'passes'/str(i),master(out,goals['targetLufs']))
 
-def tune(folder,max_passes=7,workers=2,wl=None):
+def stop_reason(rows,limit):
+    if len(rows)>=limit:
+        return 'Pass budget reached'
+    if rows:
+        parent=next(r for r in reversed(rows) if r['accepted'])
+        if all(s['targetsMet'] for s in parent['training']):
+            return 'All training targets met'
+        if len(rows)-parent['id']>=4:
+            return 'Four consecutive proposals rejected'
+
+
+def tune(folder,max_passes=7,workers=2,wl=None,*,step=False,edit=None,finish=False):
     folder=Path(folder).resolve()
     state=Status(folder).data
     require(not state['finished'],'Run already locked')
     verify_history(folder,state)
     native=load(folder/'native.json')
     adaptive='soundBank' in native
+    require(edit is None or (step and not finish and state['passes']),'Trial needs a graded parent')
+    if step:
+        require(adaptive and not (folder/'selection.json').exists(),'Need an unlocked adaptive studio run')
+        require('passLimit' in load(folder/'inputs.json'),'Initialize with --step first')
+    if (folder/'selection.json').exists():
+        require(not edit,'Selection is locked')
+        finish=True
     if adaptive:
         import studio_loop
         wl=executable('wavelength',wl)
         require(digest(wl)==native['exe'],'Wavelength changed')
         bank=load(folder/'Sounds/options.json')
+        max_passes=min(max_passes,load(folder/'inputs.json').get('passLimit',max_passes))
+    if step and not finish:
+        reason=stop_reason(state['passes'],max_passes)
+        require(not reason,reason or '')
     require(max_passes>=max(1,len(state['passes'])),'Pass limit below current count')
     with Session(folder,workers) as s:
         status=s.live
         baseline=load(folder/'passes/1/config.json')['change'] if adaptive else 'New Wavelength take'
         parent=status.data.get('selected') or s.score(1,baseline)
-        reason='Pass budget reached'
-        for i in range(len(status.data['passes'])+1,max_passes+1):
+        end=max_passes
+        if finish:
+            end=len(status.data['passes'])
+        elif step:
+            end=min(max_passes,len(state['passes'])+1)
+        for i in range(len(status.data['passes'])+1,end+1):
+            if stop_reason(status.data['passes'],max_passes):
+                break
             rows=load(folder/'passes'/str(parent)/'training.json')
-            if all(row['targetsMet'] for row in rows):
-                reason='All training targets met'
-                break
             misses=i-parent-1
-            if misses>=4:
-                reason='Four consecutive proposals rejected'
-                break
             fb=training_feedback(rows)
             if adaptive:
-                name=studio_loop.render_pass(folder,wl,i,s,parent,fb,bank)
+                name=studio_loop.render_pass(folder,wl,i,s,parent,fb,bank,edit)
             else:
                 name,cfg=propose(fb,i,misses)
                 status.update('Correction',f'Pass {i} of {max_passes} · {name} from pass {parent}.')
@@ -105,6 +127,11 @@ def tune(folder,max_passes=7,workers=2,wl=None):
                 dump(f/'config.json',dict(parent=parent,change=name,controls=cfg,feedback=fb))
                 render(folder,i,s,parent,cfg)
             parent=s.score(i,name,parent)
+        reason=stop_reason(status.data['passes'],max_passes)
+        if step and not finish:
+            status.update('Awaiting orchestrator',reason or 'Ready for one proposal from the current winner.')
+            return parent
+        reason=reason or 'Orchestrator finished'
         proof=folder/'selection.json'
         selected=folder/'passes'/str(parent)
         h=digest(selected/'render.wav')

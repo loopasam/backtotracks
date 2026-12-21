@@ -65,7 +65,7 @@ def _project(job, add):
             require(w.getnframes() and w.getframerate() == SR, 'Invalid sampler asset')
 
 
-_ABSOLUTE = re.compile(r'[a-zA-Z]:[/\\]|\\\\|(?<![\w.-])/(?!\s|$)|~[/\\]')
+_ABSOLUTE = re.compile(r'[a-zA-Z]:[/\\]|\\\\|(?<![\w.-])[/\\](?!\s|$)|(?:~|\.\.)[/\\]')
 
 
 def _redact(value):
@@ -79,24 +79,117 @@ def _redact(value):
     return value
 
 
-def _portable(folder, job, choices, sound, add):
+def _native_paths(folder, job, picks, bank, add):
+    """Relink all native channels. Only open files from the pinned generator bank."""
+    pins = {}
+    for pick in picks.values():
+        for raw, sha in pick['assets'].items():
+            require(pins.setdefault(raw, sha) == sha, 'Conflicting native asset pins')
+    generated = {}
+    options = folder/'Sounds/options.json'
+    if 'Sounds/options.json' in bank:
+        require(options.resolve() == options and digest(options) == bank['Sounds/options.json'],
+                'Changed sound options')
+        generated = {raw: sha for rows in load(options).values() for row in rows
+                     if row['kind'] == 'generated' for raw, sha in row['assets'].items()}
+    links, included = {}, {}
+    media = folder/'Sounds/generated/media'
+
+    def include(arc):
+        name = 'Sounds/generated/' + arc.removeprefix('Wavelength/')
+        raw = str(folder/name)
+        require(pins.get(raw) and generated.get(raw) == pins[raw], 'Unpinned generated media')
+        if arc not in included:
+            included[arc] = add(name, pins[raw], arc=arc)
+        return included[arc]
+
+    def link(raw):
+        if isinstance(raw, dict):
+            return dict(raw, file=link(raw.get('file')))
+        require(isinstance(raw, str) and Path(raw).is_absolute() and '..' not in Path(raw).parts
+                and not raw.startswith(('//', '\\\\')), 'Invalid native asset reference')
+        path = Path(raw)
+        if raw in generated:
+            require(path.parent == media, 'Unsafe generated media path')
+            name = 'media/' + path.name
+            sampler = dict(sfz=name) if path.suffix == '.sfz' else dict(kit={'0':name})
+            _project(dict(tracks=[dict(sampler=sampler)]), include)
+            return name
+        # Directory-backed instruments pin their member files, not the directory.
+        require(raw in pins or any(Path(p).is_relative_to(path) for p in pins),
+                'Unpinned external asset')
+        if raw not in links:
+            ext = path.suffix.lower()
+            ext = ext if re.fullmatch(r'\.[a-z0-9]{1,12}', ext) else ''
+            links[raw] = f'external/asset-{len(links)+1:03}{ext}'
+        return links[raw]
+
+    def channel(obj):
+        for field in ('state', 'ir'):
+            if field in obj:
+                obj[field] = link(obj[field])
+        if 'patch' in obj and Path(obj['patch']).is_absolute():
+            obj['patch'] = link(obj['patch'])
+        for field in ('fx', 'loopFx', 'bands'):
+            for child in obj.get(field, []):
+                channel(child)
+        for clip in obj.get('clips', []):
+            source = clip['file']
+            if isinstance(source, dict) and 'render' in source:
+                channel(source)
+            else:
+                clip['file'] = link(source)
+        sampler = obj.get('sampler', {})
+        for slot in ('sample', 'sfz', 'multisample', 'soundfont', 'dspreset', 'exs', 'patch', 'kit', 'map'):
+            if slot not in sampler:
+                continue
+            item = sampler[slot]
+            if slot in ('kit', 'map') and isinstance(item, dict):
+                for key, value in item.items():
+                    if slot == 'map' and isinstance(value, dict) and 'file' not in value:
+                        continue  # Gain, pan or tuning only.
+                    item[key] = link(value)
+            else:
+                sampler[slot] = link(item)
+
+    for item in [*job['tracks'], *job.get('buses', []), job.get('master', {})]:
+        channel(item)
+    return links
+
+
+def _portable(folder, job, choices, sound, add, bank):
     """Rewrite the verified winning project in memory. Never open external assets."""
     media = folder / 'Sounds/generated/media'
     picks = choices['choices']
-    require({k: r['id'] for k, r in picks.items()} == sound['ids'], 'Wrong studio choices')
+    native = 'finish' in sound
+    roles = choices.get('roles', {}) if native else {k:k for k in picks}
+    require(set(roles) == set(picks) and set(roles.values()) == set(sound['ids'])
+            and {k:r['id'] for k,r in picks.items() if roles[k]==k} == sound['ids'],
+            'Wrong studio choices')
     tracks = job['tracks']
     require(len(tracks) == len(picks) and {t['name'] for t in tracks} == set(picks),
             'Wrong studio tracks')
-    links = {}
+    for track in tracks:
+        name = track['name']
+        require(roles[name] in ('lead', 'pad', 'bass', 'kick', 'snare', 'hats')
+                and re.fullmatch('[a-z][a-z0-9-]{0,30}', name), 'Unexpected studio role')
+        spec = {k: track[k] for k in ('plugin', 'preset', 'state', 'sampler') if k in track}
+        require(spec == picks[name]['sound'], 'Instrument and job disagree')
+    links = _native_paths(folder, job, picks, bank, add) if native else {}
     public = {k: choices[k] for k in ('version', 'method', 'sampleRate', 'frames', 'tempo',
               'beatsPerBar', 'origin', 'gains', 'settings') if k in choices}
     public['choices'] = {}
+    if native:
+        public['roles'] = roles
     for track in tracks:
         role = track['name']
-        require(role in ('lead', 'pad', 'bass', 'kick', 'snare', 'hats'), 'Unexpected studio role')
         pick = picks[role]
         spec = {k: track[k] for k in ('plugin', 'preset', 'state', 'sampler') if k in track}
-        require(spec == pick['sound'], 'Instrument and job disagree')
+        public['choices'][role] = dict({k: pick[k] for k in (
+            'id', 'kind', 'name', 'gainDb', 'loss', 'parameters', 'aliases', 'kitId') if k in pick},
+            sound=spec, fx=track.get('fx', []))
+        if native:
+            continue
         local = pick['kind'] == 'generated'
         if local:
             sampler = spec.get('sampler', {})
@@ -137,10 +230,6 @@ def _portable(folder, job, choices, sound, add):
                         kit[key] = relink(entry, 'key-' + key)
             else:
                 sampler[slot] = relink(sampler[slot], slot)
-        public['choices'][role] = dict({k: pick[k] for k in (
-            'id', 'kind', 'name', 'gainDb', 'loss', 'fx', 'parameters', 'aliases', 'kitId') if k in pick},
-            sound=spec)
-
         if local:
             def include(arc):
                 name = 'Sounds/generated/' + arc.removeprefix('Wavelength/')
@@ -207,7 +296,7 @@ def package(folder):
         require(midi.read(4) == b'MThd', 'Invalid MIDI header')
     job = load(project['job.json'])
     if studio:
-        public, links = _portable(folder, job, load(project['choices.json']), sound, add)
+        public, links = _portable(folder, job, load(project['choices.json']), sound, add, native['soundBank'])
         rewritten.update({'Wavelength/job.json': job, 'Wavelength/choices.json': public})
     else:
         _project(job, add)
@@ -274,10 +363,17 @@ def package(folder):
                        'Use Wavelength/choices.json for instrument names and MIDI key assignments.\n'
                        'The external files and plug-in states are excluded.\n\n'
                        + ''.join('  ' + path + '\n' for path in links))
+    tempo = f"{job['tempo']} BPM" if type(job.get('tempo')) in (int,float) else 'Tempo map in job.json'
+    if studio and sound.get('finish') == 'native' and sound.get('mixes') == []:
+        processing = ('The Wavelength job includes the final mix and mastering settings.\n'
+                      'Back to Tracks applied no additional offline mix corrections.')
+    else:
+        processing = ('The Wavelength job precedes offline mix processing. Use the printed\n'
+                      'stems to reproduce the final balance.')
     notes = f"""Reproduction studio
 {_redact(state.get('title') or ('Selected performance' if studio else folder.name))}
 
-Selected pass {chosen} · {frames/SR:.3f} seconds · {job['tempo']} BPM
+Selected pass {chosen} · {frames/SR:.3f} seconds · {tempo}
 Controller lineage {' → '.join(str(k) for k in reversed(lineage))}
 
 master.wav is the finished 48 kHz stereo, 24-bit print. Place all six Stems
@@ -291,10 +387,9 @@ job.json and run this command inside Wavelength.
 
 wavelength render job.json --out render --no-png --stems float --deliver wav:24
 
-The native job precedes the offline mix and mastering stages. Use the printed
-stems to reproduce the final balance. Controller settings and training results
-are under passes. The input recordings, which the offline tuning process
-requires, are excluded. The reports retain measurements and file identifiers.
+{processing}
+Controller settings and training results are under passes. The input recordings
+are excluded. The reports retain measurements and file identifiers.
 """
     extra['Read me.txt'] = notes.encode('utf8')
     hashes.update({name: hashlib.sha256(data).hexdigest() for name, data in extra.items()})

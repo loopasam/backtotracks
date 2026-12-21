@@ -27,7 +27,6 @@ def replay_sounds(folder,wl,tmp,plan,source,pros,inputs,state):
     catalog=load(folder/'inventory.json')
     bank=load(folder/'Sounds/options.json')
     chain=[]
-    mixes=[]
     for row in state['passes']:
         if not row['accepted']:
             continue
@@ -37,14 +36,20 @@ def replay_sounds(folder,wl,tmp,plan,source,pros,inputs,state):
         cfg=load(original/'config.json')
         if cfg['kind']=='mix':
             out=loop.processed(x,g,goals,cfg['controls'])
-            mixes.append(cfg['controls'])
         else:
-            picks=loop.assigned(bank,cfg['ids'])
-            raw=loop.capture(f/'Wavelength',wl,source,plan,picks,catalog)
+            if 'finish' in cfg:
+                from studio_controls import verify_project
+                verify_project(original/'Wavelength')
+                prior=state['passes'][cfg['parent']-1]['sound']
+                raw=loop.controlled(folder,f/'Wavelength',wl,g,bank,prior,cfg)
+            else:
+                picks=loop.assigned(bank,cfg['ids'])
+                raw=loop.capture(f/'Wavelength',wl,source,plan,picks,catalog)
             for name in ('job.json','Song.mid'):
                 require(digest(f/'Wavelength'/name)==row['sound']['projectHashes'][name],
                         f'Pass {i} differs: '+name)
-            out=loop.rebuild(raw,g,goals,mixes)
+            mixes=[load(folder/'passes'/str(j)/'config.json')['controls'] for j in cfg['mixes']]
+            out=loop.rebuild(raw,g,goals,mixes,cfg.get('finish')=='native')
         print_stems(f,out)
         _,x=verified(f)
         verified(original)

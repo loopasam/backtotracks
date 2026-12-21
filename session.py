@@ -1,6 +1,6 @@
 """Create an input-only snapshot. The actual controller only sees the staged WAV files."""
 from common import *
-def stage(folder,source,refs,ffmpeg=None,bpm=None,meter=None):
+def stage(folder,source,refs,ffmpeg=None,bpm=None,meter=None,pass_limit=None):
     folder,source=Path(folder),Path(source)
     require(len(refs) in (2,3),'Select two or three production references')
     require(not (folder/'inputs.json').exists() and not (folder/'passes').exists(),'Use a new output directory')
@@ -28,6 +28,8 @@ def stage(folder,source,refs,ffmpeg=None,bpm=None,meter=None):
             names.append(f.stem)
             live.data.setdefault('proSpectra',[]).append(spectrum(z))
     manifest=dict(files=specs,bpm=bpm,beats_per_bar=meter)
+    if pass_limit is not None:
+        manifest['passLimit']=pass_limit
     if (folder/'inventory.json').is_file():
         manifest['inventoryHash']=digest(folder/'inventory.json')
     dump(folder/'inputs.json',manifest)

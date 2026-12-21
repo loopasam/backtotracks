@@ -2,7 +2,7 @@
 
 **Back to Tracks** rebuilds an instrumental recording as an editable [Wavelength](https://wavelength.run/) project. Give it one song and two or three mix references. It transcribes the parts, auditions instruments and drum kits, renders new performances and compares successive mixes locally.
 
-[Quick start](#quick-start) · [Studio setup](#studio-setup) · [Outputs](#outputs) · [How scoring works](#how-scoring-works) · [Tests](#tests)
+[Quick start](#quick-start) · [Studio setup](#studio-setup) · [Orchestration](docs/orchestration.md) · [Outputs](#outputs) · [How scoring works](#how-scoring-works) · [Tests](#tests)
 
 > **Experimental.** Start with a short instrumental that has a steady pulse and distinct parts. The system estimates a new arrangement from the recording. It cannot recover the original studio session or recreate vocals.
 
@@ -53,6 +53,19 @@ python reproduce.py --inventory runs/setup --source song.wav --references mix-a.
 
 [Inventory checks and the production boundary](docs/studio.md)
 
+## Tuning with an agent
+
+An unattended run now tries native Wavelength changes alongside sound replacements and offline corrections. To let a model choose each trial, add `--step` to the initial command. The baseline counts against the pass budget. The run pauses before validation.
+
+```sh
+python wavelength_tools.py --run runs/first
+python orchestrate.py runs/first
+python orchestrate.py runs/first --preview edit.json
+python orchestrate.py runs/first --trial edit.json
+```
+
+Each trial starts from the current winner. The grader decides whether to keep it. Use `--finish` when ready to lock the selection. The [orchestration guide](docs/orchestration.md) covers native edits, training feedback, replay and the optional [Codex skill](skills/backtotracks/SKILL.md). These commands run locally and make no model API calls.
+
 ## Outputs
 
 ```sh
@@ -71,7 +84,7 @@ The export command builds and verifies `runs/first/Studio.zip`. Choose what to o
 
 The exported job uses the winning sounds. The archive includes generated media. Third-party samples, plug-in files and saved states stay on your machine. To move a project, read `Read me.txt` in the archive for relinking instructions. The local run's `Wavelength/job.json` keeps the original paths.
 
-The MIDI and Wavelength job capture the performance **before** the offline mix corrections. To reproduce the selected master exactly, line up all six printed stems at time zero with unity gain. Include `residual.wav`, which carries the effects return and rounding remainder.
+The Wavelength job includes accepted native changes and precedes any offline mix corrections. MIDI cannot represent every automation curve, articulation or audio clip. To reproduce the selected master exactly, line up all six printed stems at time zero with unity gain. Include `residual.wav`, which carries shared processing and the rounding remainder.
 
 ## How scoring works
 

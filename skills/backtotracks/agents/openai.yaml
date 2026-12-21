@@ -1,0 +1,4 @@
+interface:
+  display_name: "Back to Tracks"
+  short_description: "Tune a Wavelength reproduction with the grader"
+  default_prompt: "Use $backtotracks to inspect my active reproduction and improve the weakest training measure within its remaining pass budget."

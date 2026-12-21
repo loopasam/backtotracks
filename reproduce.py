@@ -23,9 +23,11 @@ def options(argv=None):
     a.add_argument('--workers',type=int,choices=range(1,5),default=2)
     a.add_argument('--max-passes',type=int,default=7,help='Includes the native take')
     a.add_argument('--resume',action='store_true',help='Continue an interrupted run from the last committed checkpoint')
+    a.add_argument('--step',action='store_true',help='Pause after grading one pass. Continue with orchestrate.py')
     a.add_argument('--port',type=int,help='Serve the live dashboard on localhost while this command runs')
     p=a.parse_args(argv)
     if p.max_passes<1:a.error('Set --max-passes to at least one')
+    if p.step and p.generated_only:a.error('Stepping requires the adaptive studio')
     if p.bpm is not None and not 30<=p.bpm<=300:a.error('Tempo must be between 30 and 300')
     if p.meter is not None and not 2<=p.meter<=12:a.error('Meter must be between 2 and 12')
     if p.port is not None and not 1<=p.port<=65535:a.error('Invalid port')
@@ -37,6 +39,13 @@ def options(argv=None):
     return p
 
 def main(p):
+    if p.resume and (p.out/'inputs.json').is_file():
+        from orchestrate import writer
+        with writer(p.out):
+            return produce(p)
+    return produce(p)
+
+def produce(p):
     folder=p.out.resolve()
     if p.resume:
         if (folder/'status.json').is_file():
@@ -64,7 +73,7 @@ def main(p):
             if not p.generated_only:
                 from studio_loop import inventory
                 inventory(folder,wl,p.inventory)
-            stage(folder,p.source,p.references,p.ffmpeg,p.bpm,p.meter)
+            stage(folder,p.source,p.references,p.ffmpeg,p.bpm,p.meter,p.max_passes if p.step else None)
         if not (folder/'plan.json').is_file():transcribe(folder)
         if not (folder/'native.json').exists():
             partial=folder/'Wavelength'
@@ -81,8 +90,12 @@ def main(p):
         if (folder/'selection.json').is_file():
             p.max_passes=len(Status(folder).data['passes'])
         from tuning import tune
-        selected=tune(folder,p.max_passes,p.workers,wl)
-        print('Selected pass',selected,folder/'master.wav',flush=True)
+        if p.step:
+            selected=tune(folder,p.max_passes,p.workers,wl,step=True)
+            print('Current winner',selected,flush=True)
+        else:
+            selected=tune(folder,p.max_passes,p.workers,wl)
+            print('Selected pass',selected,folder/'master.wav',flush=True)
     except (Exception,KeyboardInterrupt) as exc:
         Status(folder).update('Paused',str(exc) or 'Interrupted')
         raise

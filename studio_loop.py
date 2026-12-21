@@ -151,41 +151,102 @@ def processed(parts,g,goals,controls):
     return master(result,goals['targetLufs'])
 
 
-def rebuild(raw,g,goals,chain):
+def rebuild(raw,g,goals,chain,native=False):
     """Reapply only the accepted DSP history to the new native performance."""
-    out=master(raw,goals['targetLufs'])
+    out=raw if native else master(raw,goals['targetLufs'])
     for cfg in chain:
         out=processed(rounded(out),g,goals,cfg)
     return out
 
 
-def render_pass(folder,wl,i,session,parent,feedback,bank):
+def automatic(folder,rows,feedback):
+    """Leave budget for sound changes and linked DSP, and rotate native hypotheses."""
+    from native_policy import suggest
+    parent=next(r for r in reversed(rows) if r['accepted'])
+    job=load(project(folder,parent['sound']['project'])/'job.json')
+    attempt=sum(r['sound'].get('automatic',False) for r in rows)
+    patch=suggest(job,feedback,attempt)
+    if patch:
+        return {**patch,'pass':len(rows)+1,'parent':parent['id']}
+
+
+def native_config(i,rows,feedback,bank,edit,automatic=False):
+    from studio_controls import header
+    parent=next(r for r in reversed(rows) if r['accepted'])
+    prior=parent['sound']
+    header(edit,i,parent['id'])
+    ids={**prior['ids'],**edit.get('choices',{})}
+    assigned(bank,ids)
+    return dict(kind='native',parent=parent['id'],feedback=feedback,skipped=[],
+                change=edit['change'],ids=ids,project=i,controls={},edit=edit,automatic=automatic,
+                finish=edit.get('finish',prior.get('finish','linked')),
+                mixes=[] if 'finish' in edit else prior['mixes'])
+
+
+def inherit(cfg,prior):
+    if 'finish' in prior:
+        cfg['finish']=prior['finish']
+    return cfg
+
+
+def controlled(folder,path,wl,g,bank,prior,cfg):
+    """Replay from an immutable parent. Rejected projects are never edited in place."""
+    from studio_controls import compile_job
+    from studio_render import render_job
+    base=project(folder,prior['project'])
+    job,picks,roles=compile_job(folder,wl,base,bank,cfg['ids'],cfg.get('edit',{}))
+    if path.exists():
+        path.rename(path.with_name('interrupted-'+uuid.uuid4().hex))
+    return render_job(path,g.source,g.plan,wl,picks,job,roles)
+
+
+def render_pass(folder,wl,i,session,parent,feedback,bank,edit=None):
     g=session.scorer
     status=session.live
     goals=load(folder/'targets.json')
     f=folder/'passes'/str(i)
     skipped=[]
+    rows=status.data['passes']
+    prior=rows[parent-1]['sound']
+    auto=edit is None
+    if auto and i>=5 and i%6 in (1,5):
+        edit=automatic(folder,rows,feedback)
     while True:
-        cfg=proposal(i,status.data['passes'],feedback,bank,skipped)
+        if edit is not None:
+            cfg=native_config(i,rows,feedback,bank,edit,auto)
+        else:
+            cfg=inherit(proposal(i,rows,feedback,bank,skipped),prior)
         require(cfg['parent']==parent,'Wrong studio parent')
-        status.update('Replacement' if cfg['kind']=='replacement' else 'Correction',
+        status.update({'replacement':'Replacement','native':'Wavelength','mix':'Correction'}[cfg['kind']],
                       f"Pass {i} from pass {parent} · {cfg['change']}")
         if cfg['kind']=='mix':
             _,x=verified(folder/'passes'/str(parent))
             out=processed(x,g,goals,cfg['controls'])
         else:
-            picks=assigned(bank,cfg['ids'])
             try:
-                raw=capture(project(folder,i),wl,g.source,g.plan,picks,load(folder/'inventory.json'))
+                if 'finish' in cfg:
+                    raw=controlled(folder,project(folder,i),wl,g,bank,prior,cfg)
+                else:
+                    picks=assigned(bank,cfg['ids'])
+                    raw=capture(project(folder,i),wl,g.source,g.plan,picks,load(folder/'inventory.json'))
+                chain=[load(folder/'passes'/str(j)/'config.json')['controls'] for j in cfg['mixes']]
+                out=rebuild(raw,g,goals,chain,cfg.get('finish')=='native')
+                print_stems(f,out)
             except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
+                if not auto:
+                    raise
+                if edit is not None:
+                    dump(f/'unavailable-native.json',dict(edit=edit,error=str(exc)))
+                    status.update('Unavailable','Native edit failed. Trying the regular policy.')
+                    edit=None
+                    continue
                 # A broken asset cannot become an accepted assignment or consume a scored pass.
                 skipped.append(cfg['ids'])
                 dump(f/f'unavailable-{len(skipped)}.json',dict(ids=cfg['ids'],error=str(exc)))
                 status.update('Unavailable','Sound trial could not render. Keeping the accepted parent.')
                 continue
-            chain=[load(folder/'passes'/str(j)/'config.json')['controls'] for j in cfg['mixes']]
-            out=rebuild(raw,g,goals,chain)
-        print_stems(f,out)
+        if cfg['kind']=='mix':
+            print_stems(f,out)
         dump(f/'config.json',cfg)
         return cfg['change']
 
@@ -194,9 +255,10 @@ def journal(folder,i):
     cfgpath=folder/'passes'/str(i)/'config.json'
     cfg=load(cfgpath)
     bank=load(folder/'Sounds/options.json')
-    return dict(**{k:cfg[k] for k in ('ids','kind','project','mixes','skipped')},
-                names=names(assigned(bank,cfg['ids'])),configHash=digest(cfgpath),
-                projectHashes=hashes(project(folder,cfg['project'])))
+    path=project(folder,cfg['project'])
+    picks=load(path/'choices.json')['choices'] if 'finish' in cfg else assigned(bank,cfg['ids'])
+    return dict(**{k:cfg[k] for k in ('ids','kind','project','mixes','skipped','finish','automatic') if k in cfg},
+                names=names(picks),configHash=digest(cfgpath),projectHashes=hashes(path))
 
 
 def check_pass(folder,row,previous,bank,native):
@@ -215,7 +277,12 @@ def check_pass(folder,row,previous,bank,native):
             expected=proposal(i,previous,fb,bank,skipped)
             require(expected['kind']=='replacement' and ids==expected['ids'],'Incorrect skipped assignment')
             skipped.append(ids)
-        require(cfg==proposal(i,previous,fb,bank,skipped),'Sound policy mismatch')
+        if cfg['kind']=='native':
+            edit=automatic(folder,previous,fb) if cfg['automatic'] else cfg['edit']
+            expected=native_config(i,previous,fb,bank,edit,cfg['automatic'])
+        else:
+            expected=inherit(proposal(i,previous,fb,bank,skipped),prior['sound'])
+        require(cfg==expected,'Sound policy mismatch')
         require(prefer(row['training'],prior['training'])==row['accepted'],'Incorrect training decision')
     require(row['sound']==journal(folder,i),'Sound journal or native assets changed')
 
@@ -224,9 +291,13 @@ def finalize(folder,row):
     """Expose the selected editable project, even when the latest proposal was rejected."""
     meta=row['sound']
     picks=assigned(load(folder/'Sounds/options.json'),meta['ids'])
-    verify_assets(picks,load(folder/'inventory.json'))
     src=project(folder,meta['project'])
     require(hashes(src)==meta['projectHashes'],'Selected project changed')
+    if 'finish' in meta:
+        from studio_controls import verify_project
+        verify_project(src)
+    else:
+        verify_assets(picks,load(folder/'inventory.json'))
     dest=folder/'Wavelength'
     dest.mkdir(exist_ok=True)
     for name in PROJECT_FILES:

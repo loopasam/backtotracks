@@ -94,7 +94,8 @@ class Session:
             extra['instruments']=chosen['sound']['names']
         dump(f/'record.json',row)
         stream.update('Scored',f'Pass {i} · {reason}',passes=[*stream.data['passes'],row],selected=best,**extra)
-        print(r['totals'],[g['id'] for g in r['gates'] if not g['passed']],flush=True)
+        if 'passLimit' not in load(self.folder/'inputs.json'):
+            print(r['totals'],[g['id'] for g in r['gates'] if not g['passed']],flush=True)
         return best
     def validate(self,selected):
         self.live.update('Validation',f'Pass {selected} locked. Measuring reserved passages without further tuning.')
