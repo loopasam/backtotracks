@@ -2,6 +2,25 @@
 
 BackToTracks has two ways to choose a trial. The built-in policy runs locally and ranks a bounded set of musical changes. In a stepped session an agent can propose any supported native musical edit, including settings outside that shortlist. Both use the same Wavelength renderer, training grader and selection lock. No service or agent API key is required.
 
+## Adaptive tracks
+
+Preview a source with `python arrangement.py --source song.wav`. This reads the recording and prints JSON. It requires no inventory or reference files, creates no run and makes no instrument choices. Production performs the same analysis when you start a new studio run.
+
+The planner begins with the transcribed notes. It separates kick and snare, drops empty parts and looks for recurring differences within each remaining part.
+
+| Evidence in the recording | Possible split |
+| --- | --- |
+| Short attacks alternating with held notes | Chord stabs and sustained backing |
+| Different upper harmonic levels at the same relative pitch | Dark and bright leads, or sub and fuller bass |
+| Notes consistently stronger on opposite sides of the stereo field | Independent left and right parts with initial pan settings |
+| Different attack spectra or hat decays | Alternate drum sounds or open and closed hats |
+
+Each group needs at least four measured attacks in the non-reserved material, spread over at least 350 ms. The planner checks whether the measurements form two distinct groups. Changes of key or velocity alone do not justify a split. Similar chord tones normally count as one attack. A reserved passage can follow a learned rule but cannot set a threshold. This analysis estimates playable parts. It cannot identify the original plug-ins, reliably disentangle unison layers or recover notes the transcription missed.
+
+The [planner](../arrangement.py) allows up to three lead tracks, three chord tracks and two each for bass, kick, snare and hats. The 14-track ceiling bounds automatic audition cost. Most songs need fewer. Each normalized note goes to exactly one inferred track. The main track keeps its familiar ID, such as `lead`. A second track might be `lead-bright`. Each gets its own candidate list, key checks, sound, level and effects. Two tracks can choose the same patch if it fits both performances.
+
+The layout stays fixed during automatic comparisons. The orchestrator can add or remove explicit layers in stepped mode. The overview reports the active `trackCount`, a `roles` map including layers, and inferred `orchestration` evidence. Use exact track names from `tracks` when editing. The dashboard compares the instruments in each pass with its parent. The score stays comparable because the grader always receives lead, pad, bass, drums, hats and the shared return. Pre-existing runs retain their saved layout. The `--generated-only` path keeps its original fixed arrangement.
+
 ## Start and inspect
 
 Use a new private folder and a trusted installation. Set `WAVELENGTH_EXE` or put Wavelength on PATH. The optional [Codex skill](../skills/backtotracks/SKILL.md) can be copied as a folder to `~/.codex/skills/backtotracks`. Open the checkout when invoking `$backtotracks`.
@@ -57,8 +76,8 @@ Objects merge recursively, arrays replace in full, and `null` deletes a key. Pre
 
 | Field | Effect |
 | --- | --- |
-| `choices` | Select qualified sound IDs by base role. A change loads the matched fader and resets instrument-specific settings. Processing, performance and other roles are preserved. |
-| `layers` | Clone a base track before applying track edits. `{"air":"pad"}` adds a layer routed to the pad stem. `{"air":null}` removes it. Use unique lowercase names up to 31 characters with digits or hyphens. |
+| `choices` | Select qualified sound IDs by inferred track name from the matching `choices` list. A change loads the matched fader and resets instrument-specific settings. Processing, performance and sibling tracks are preserved. |
+| `layers` | Clone an inferred track before applying edits. `{"air":"pad"}` adds a layer routed to the pad stem. If `lead-bright` exists, `{"echo":"lead-bright"}` inherits its notes and routes to lead. `{"air":null}` removes the added layer. Use unique lowercase names up to 31 characters with digits or hyphens. |
 | `tracks` | Native fields by track name. Includes plug-in, preset, registered state, synth patch, sampler mapping, clips, drum, parameters, mixer, inserts, sends, automation, articulations, MIDI effects, groove and notes. Changing the plug-in clears incompatible instrument settings. |
 | `noteEdits` | Edit zero-based indices after track edits. `{"lead":{"3":{"vel":0.73,"vibrato":0.08}}}` modifies one note. Use the full notes array to add, remove or reorder notes. |
 | `job` | Tempo map, meter changes, groove, harmony, markers, buses, master chain and normalization. Setting master loudness removes peak normalization. The grading grid remains fixed to the source. |

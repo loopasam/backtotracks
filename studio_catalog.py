@@ -16,6 +16,7 @@ import subprocess
 PITCHED = ("lead", "pad", "bass")
 KEYS = {"kick": 36, "snare": 38, "hats": 42}
 KIT_KEYS = {"kick": (35, 36), "snare": (38, 40), "hats": (42, 44, 46)}
+ROLES = (*PITCHED, *KEYS)
 AUDIO = {".wav", ".aif", ".aiff", ".flac", ".ogg", ".mp3", ".caf"}
 OTHER = {".sfz", ".exs", ".nki", ".fxp", ".multisample", ".sf2", ".sf3", ".dspreset"}
 LIMIT = 12
@@ -34,6 +35,23 @@ BANKS = {
 }
 HIT = re.compile(r"\b(kicks?|bd|bass drums?|snares?|sd|claps?|cp|(?:hi ?)?hats?|hh|chh|ohh)\b")
 EXCLUDE = re.compile(r"\b(?:loops?|demos?|bpm|phrases?|fills?|reverse|reversed|breaks?|stems?)\b")
+
+# Search hints for an observed performance. Names help allocate the limited
+# audition slots, but the training audio still decides between the candidates.
+CHARACTERS = {
+    "short": "short|pluck|pick|muted?|chop|stab|guitar|mallet|hits?|vlshort",
+    "sustain": "sustain|pad|strings?|warm|violin|organ|smooth|vl",
+    "bright": "bright|brass|saw|fm|bell|trumpet|slap|clap|open",
+    "dark": "dark|analog|warm|soft|rhodes|muted?|closed",
+    "high": "high|bell|flute|saw|violin|strings?|brass|arp|slap",
+    "low": "low|deep|sub|analog|warm|cello|vc|rhodes",
+    "open": "open|ohh",
+    "closed": "closed?|chh|pedal|foot",
+    "accent": "accent|hard|brass|stab|slap|clap|crack|punch",
+    "soft": "soft|light|brush|ghost|rhodes|warm|smooth",
+    "sub": "sub|sine|deep",
+    "body": "analog|pick|thumb|funky|live|fm|punch|fat|solid|snare",
+}
 
 
 def _words(text):
@@ -108,7 +126,7 @@ def _inventory(roots, scratch, warnings):
     return files
 
 
-def _percussion(items, key):
+def _percussion(items, key, required=()):
     # Spread early picks over different folders AND different hit families.
     groups = defaultdict(list)
     for (family, folder), paths in items.items():
@@ -116,8 +134,15 @@ def _percussion(items, key):
         groups[family].append(paths)
     streams = [_round_robin(groups[k]) for k in sorted(groups)]
     for path in _round_robin(streams):
-        yield dict(name=path.stem, kind="sample", sound=dict(plugin="builtin:sampler",
-                   sampler=dict(sample=str(path), root=key, oneShot=True, attack=0)))
+        sample = dict(name=path.stem, kind="sample")
+        if len(required) > 1:
+            # Several equivalent triggers on one split track should play a
+            # one-shot at its original pitch. Declare every shared key.
+            sampler = dict(kit={str(k): str(path) for k in required}, oneShot=True, retrigger="cut")
+            sample["aliases"] = {str(k): key for k in required if k != key}
+        else:
+            sampler = dict(sample=str(path), root=key, oneShot=True, attack=0)
+        yield dict(sample, sound=dict(plugin="builtin:sampler", sampler=sampler))
 
 
 def _usable(row):
@@ -168,7 +193,7 @@ def _mapped_kits(rows, files, roots, required=None):
         yield _kit(row["name"], folder, "mapped", notes, required)
 
 
-def _family_kits(hits, kit_folders):
+def _family_kits(hits, kit_folders, required=None):
     """Group like-named one-shots in one folder or sibling instrument folders."""
     groups = defaultdict(lambda: defaultdict(list))
     for role, items in hits.items():
@@ -210,22 +235,27 @@ def _family_kits(hits, kit_folders):
         notes[35] = next(iter(samples["kick"][1:]), notes[36])
         notes[40] = next(iter(samples["snare"][1:]), notes[38])
         notes[44] = next(iter(samples["pedal"]), notes[42])
-        kit = _kit(label or folder.name, folder, "family", notes)
-        for role, key in (("kick", 35), ("snare", 40), ("hats", 44)):
-            if notes[key] == notes[KEYS[role]]:
-                kit[role]["aliases"] = {str(key):KEYS[role]}
+        kit = _kit(label or folder.name, folder, "family", notes, required)
+        for part in kit.values():
+            triggers = part["sound"]["sampler"]["kit"]
+            for key, primary in ((35, 36), (40, 38), (44, 42)):
+                if str(key) in triggers and notes[key] == notes[primary]:
+                    part["aliases"] = {str(key): primary}
         by_folder[folder].append(kit)
     yield from _round_robin(by_folder.values())
 
 
-def _banks(rows, role):
+def _banks(rows, role, character=None):
     groups = defaultdict(list)
+    patterns = BANKS[role]
+    if role == "pad" and character in ("short", "accent", "bright"):
+        patterns += ("guitar|pluck|stab|mallet|trumpet|horn|vlshort",)
     for row in rows:
         text = _words(row["name"]+" "+row.get("category", ""))
         if re.search(r"\b(kit|dkit|fx|loops?|drums?)\b", text) or (
                 role != "bass" and "bass" in text.split()):
             continue
-        for priority, pattern in enumerate(BANKS[role]):
+        for priority, pattern in enumerate(patterns):
             if re.search(r"\b(?:"+pattern+r")\b", text):
                 groups[priority].append(row)
                 break
@@ -235,12 +265,36 @@ def _banks(rows, role):
                    sampler={kind:row["path"]}))
 
 
-def _patches(presets, role):
+def _patches(presets, role, character=None):
     groups = defaultdict(list)
     for p in presets:
         groups[p.get("category")].append(p["name"])
-    for name in _round_robin(groups[c] for c in FAMILIES[role]):
+    families = FAMILIES[role]
+    if role == "lead" and character in ("sustain", "dark", "soft"):
+        families += ("Pad",)
+    for name in _round_robin(groups[c] for c in families):
         yield dict(name=name, kind="preset", sound=dict(plugin="builtin:synth", preset=name))
+
+
+def _prefer(stream, character):
+    """Stable promotion within a source type preserves diversity across types."""
+    pattern = CHARACTERS.get(character)
+    if not pattern:
+        yield from stream
+        return
+    hint = re.compile(r"\b(?:" + pattern + r")\b")
+    rest = {}
+    for row in stream:
+        name = row["name"]
+        if row["kind"] == "sample":
+            sampler = row["sound"]["sampler"]
+            path = sampler["sample"] if "sample" in sampler else next(iter(sampler["kit"].values()))
+            name += " " + Path(path).parent.name
+        if hint.search(_words(name)):
+            yield row
+        elif len(rest) < LIMIT:
+            rest.setdefault(json.dumps(row["sound"], sort_keys=True), row)
+    yield from rest.values()
 
 
 def _states(entries, plugins, warnings):
@@ -350,7 +404,17 @@ def scan(wl: Path, roots: list[Path], states: list[str], scratch: Path):
 
 
 def shortlist(catalog, requirements=None):
-    """Build bounded candidate lists from a saved inventory without accessing the machine."""
+    """Build bounded, independent options per track from a saved inventory.
+
+    Legacy requests without explicit roles keep the original six lists.
+    """
+    adaptive = any("role" in row for row in (requirements or {}).values())
+    roles = {k: k for k in ROLES}
+    if adaptive:
+        roles = {k: row.get("role", k) for k, row in requirements.items()}
+        if any(v not in ROLES or (k in ROLES and v != k) for k, v in roles.items()):
+            raise ValueError("Unknown or conflicting instrument role")
+    character = {k: requirements[k].get("character", "default") if adaptive else None for k in roles}
     disabled = set()
     for p in catalog.get("plugins", []):
         if not _usable(p):
@@ -372,18 +436,26 @@ def shortlist(catalog, requirements=None):
     presets = [p for p in catalog["presets"] if _usable(p) and "builtin:synth" not in disabled]
     states = [p for p in catalog["states"] if _usable(p) and p["sound"]["plugin"] not in disabled]
     candidates = {}
-    for role in PITCHED:
+    for name, role in roles.items():
+        if role not in PITCHED:
+            continue
         # Prioritize an explicit patch, then audition at least one sound from
         # each available source before giving more slots to the synthesizer.
-        synth = _patches(presets, role)
-        streams = [deepcopy(states[:2]), synth, _banks(bank_types["multisample"], role),
-                   synth, _banks(bank_types["sfz"], role), synth]
-        candidates[role] = _bound(_round_robin(streams))
+        hint = character[name]
+        synth = _prefer(_patches(presets, role, hint), hint)
+        multi = _prefer(_banks(bank_types["multisample"], role, hint), hint)
+        sfz = _prefer(_banks(bank_types["sfz"], role, hint), hint)
+        streams = [deepcopy(states[:2]), synth, multi, synth, sfz, synth]
+        candidates[name] = _bound(_round_robin(streams))
 
     complete, partial = [], defaultdict(list)
     # A map may lack alternate articulations which the current score never requests.
-    required=KIT_KEYS if requirements is None else {
-        k:requirements[k]['requiredKeys'] for k in KIT_KEYS if k in requirements}
+    required = KIT_KEYS if requirements is None else {
+        k: requirements[k].get("requiredKeys") for k in roles if roles[k] in KEYS and k in requirements}
+    if adaptive:
+        for k, keys in required.items():
+            if not keys or any(type(key) is not int or key not in KIT_KEYS[roles[k]] for key in keys):
+                raise ValueError("Expected valid percussion keys for "+k)
     for kit in _mapped_kits(bank_types["kit"], files, catalog.get("roots", []), required):
         if kit and len(kit) == len(required):
             complete.append(kit)
@@ -391,14 +463,23 @@ def shortlist(catalog, requirements=None):
             for role, part in kit.items():
                 partial[role].append(part)
     folders = {Path(r["path"]) for r in catalog["samples"] if r["kind"] == "kit" and r.get("path")}
-    kits = list(_round_robin([complete, _family_kits(hits, folders)]))
-    for role, key in KEYS.items():
+    families = _family_kits(hits, folders, required if adaptive else None)
+    kits = list(_round_robin([complete, families])) if not adaptive or required else []
+    for name, role in roles.items():
+        if role not in KEYS:
+            continue
+        keys = required[name] if adaptive else ()
+        key = keys[0] if keys else KEYS[role]
         drum = dict(name="Built-in "+role, kind="drums", kitId="builtin:drums",
                     sound={"plugin":"builtin:drums"})
         builtin = [] if "builtin:drums" in disabled else [drum]
-        individual = _round_robin([_percussion(hits[role], key), partial[role]])
-        candidates[role] = _bound(_round_robin([builtin, (kit[role] for kit in kits if role in kit), individual]))
+        hits_for_part = _prefer(_percussion(hits[role], key, keys), character[name])
+        individual = _round_robin([hits_for_part, partial[name]])
+        candidates[name] = _bound(_round_robin([builtin, (kit[name] for kit in kits if name in kit), individual]))
 
+    if adaptive:
+        return {k: [dict(row, role=roles[k], character=character[k]) for row in candidates[k]]
+                for k in roles}
     return candidates
 
 

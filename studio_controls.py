@@ -373,7 +373,7 @@ def compile_job(folder, wl, parent_path, bank, ids, edit):
         require(isinstance(source,str) and source in bank and re.fullmatch('[a-z][a-z0-9-]{0,30}',name)
                 and name not in tracks and not name.startswith('bttmonitor'), 'Invalid layer name or role')
         tracks[name] = dict(deepcopy(tracks[source]), name=name)
-        roles[name] = source
+        roles[name] = roles[source]
         picks[name] = deepcopy(picks[source])
     require(len(tracks)<=64,'Too many layers')
     for section in ('tracks','noteEdits'):

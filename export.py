@@ -157,14 +157,23 @@ def _native_paths(folder, job, picks, bank, add):
     return links
 
 
-def _portable(folder, job, choices, sound, add, bank):
+def _portable(folder, job, choices, sound, add, bank, orchestration=None):
     """Rewrite the verified winning project in memory. Never open external assets."""
     media = folder / 'Sounds/generated/media'
     picks = choices['choices']
     native = 'finish' in sound
-    roles = choices.get('roles', {}) if native else {k:k for k in picks}
-    require(set(roles) == set(picks) and set(roles.values()) == set(sound['ids'])
-            and {k:r['id'] for k,r in picks.items() if roles[k]==k} == sound['ids'],
+    ids = sound['ids']
+    # The locked score identifies tracks with their own auditioned bank.
+    # Native layers may share a role but never replace those assignments.
+    if orchestration is None:
+        base = {k:k for k in ids}
+    else:
+        base = {k:r['role'] for k,r in orchestration['tracks'].items()}
+    roles = choices.get('roles', {}) if native or orchestration is not None else {k:k for k in picks}
+    require(set(base) == set(ids) and set(roles) == set(picks)
+            and (native or set(picks) == set(ids))
+            and set(roles.values()) == set(base.values())
+            and all(roles.get(k) == role and picks[k]['id'] == ids[k] for k,role in base.items()),
             'Wrong studio choices')
     tracks = job['tracks']
     require(len(tracks) == len(picks) and {t['name'] for t in tracks} == set(picks),
@@ -179,8 +188,9 @@ def _portable(folder, job, choices, sound, add, bank):
     public = {k: choices[k] for k in ('version', 'method', 'sampleRate', 'frames', 'tempo',
               'beatsPerBar', 'origin', 'gains', 'settings') if k in choices}
     public['choices'] = {}
-    if native:
+    if native or orchestration is not None:
         public['roles'] = roles
+    included = {}
     for track in tracks:
         role = track['name']
         pick = picks[role]
@@ -235,7 +245,10 @@ def _portable(folder, job, choices, sound, add, bank):
                 name = 'Sounds/generated/' + arc.removeprefix('Wavelength/')
                 expected = pick['assets'].get(str(folder / name))
                 require(expected, 'Unpinned generated media')
-                return add(name, expected, arc=arc)
+                if arc not in included:
+                    included[arc] = (add(name, expected, arc=arc), expected)
+                require(included[arc][1] == expected, 'Conflicting generated media pins')
+                return included[arc][0]
             _project({'tracks': [track]}, include)
     require(_redact(job) == job, 'Unrecognized local path in studio job')
     return public, sorted(links.values())
@@ -296,7 +309,9 @@ def package(folder):
         require(midi.read(4) == b'MThd', 'Invalid MIDI header')
     job = load(project['job.json'])
     if studio:
-        public, links = _portable(folder, job, load(project['choices.json']), sound, add, native['soundBank'])
+        orchestration = load(paths['plan.json']).get('orchestration')
+        public, links = _portable(folder, job, load(project['choices.json']), sound, add,
+                                  native['soundBank'], orchestration)
         rewritten.update({'Wavelength/job.json': job, 'Wavelength/choices.json': public})
     else:
         _project(job, add)

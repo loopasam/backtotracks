@@ -9,7 +9,7 @@ from common import SR, TARGETS, digest, dump, gain, load, require, rms, utc
 import production41
 from session import unstage
 from studio_catalog import shortlist
-from studio_plan import generated, prepare, requirements, windows
+from studio_plan import generated, prepare, requirements, roles, windows
 from studio_probe import audition
 from studio_selection import choose, context, evaluate_fx, identity, listen, track, _metrics
 
@@ -154,7 +154,7 @@ def propose_sounds(folder,wl,source,plan,catalog,goals,scratch,live):
     return dict(version=1,mode='sound-proposal',ready=not problems,issues=problems,
         tempo=plan['bpm'],beatsPerBar=plan['beats_per_bar'],duration=len(source)/SR,
         windows=spans,requirements=needs,roles=picks,counts=counts,masterTrimDb=round(trim,4),
-        routes=dict(lead='lead',pad='pad',bass='bass',kick='drums',snare='drums',hats='hats'),
+        routes={k:('drums' if r in ('kick','snare') else r) for k,r in roles(plan).items()},
         ensemble=checks,coverage=coverage,targets=goals,proposedLevelLufs=goals['targetLufs'],
         engine=str(wl),engineHash=digest(wl),passCount=0)
 

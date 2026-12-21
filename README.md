@@ -18,7 +18,15 @@ python -m pip install -r requirements.txt
 
 Choose three different recordings. The **source** supplies the melody, timing, phrasing and arrangement. The **references** define a range for production qualities such as tonal balance, bass distribution and loudness. Pick tracks with a similar style and instrumentation. They do not need to share a key or tempo.
 
-To check what's available on this machine, start with [Studio setup](#studio-setup). The following command starts the full production workflow.
+To check what's available on this machine, start with [Studio setup](#studio-setup). To preview the proposed instruments without choosing sounds, rendering or starting a run, use
+
+```sh
+python arrangement.py --source song.wav
+```
+
+The [arrangement planner](docs/orchestration.md#adaptive-tracks) chooses a track count for each song. A solo melody can stay on one track. A repeating call and response can become two leads with separate sounds, MIDI notes, effects and faders. The preview prints the proposed track names, note counts and reasons for each split. Use the same optional `--bpm` and `--meter` hints for preview and production.
+
+The following command starts the full production workflow.
 
 ```sh
 python reproduce.py --source song.wav --references mix-a.wav mix-b.wav --out runs/first --port 8800
@@ -77,7 +85,8 @@ The export command builds and verifies `runs/first/Studio.zip`. Choose what to o
 | I want to… | Open in the archive |
 | --- | --- |
 | Hear the selected mix | `master.wav` · stereo, 48 kHz, 24-bit |
-| Edit the notes in a DAW | `Wavelength/Song.mid` |
+| Edit the notes of individual instruments in a DAW | `Wavelength/Song.mid` |
+| Inspect the inferred tracks and routing | `plan.json` and `Wavelength/choices.json` |
 | Change instruments or the native arrangement | `Wavelength/job.json` and its adjacent `media/` folder |
 | Remix the processed audio | `Stems/` · lead, pad, bass, drums, hats and effects return |
 | Inspect a decision | `selection.json`, `validation.json` and the reports under `passes/` |
@@ -99,7 +108,7 @@ The first render gives the system a baseline. Each new proposal starts from the 
 
 The grader evaluates up to **36 measures and 10 quality gates**. It chooses passes using training passages and checks reserved passages after locking the winner. The dashboard shows the full-song scores throughout. A high average can still hide a missed note or a dropout, so the gates matter too.
 
-**Complete** means the run finished. Check `passed` in `status.json` to see whether the full render and every evaluated passage met all applicable requirements. These scores are estimates. A pitched kick can obscure the bass detector, and overlapping instruments can confuse transcription. The current engine uses a single tempo grid and five instrument roles.
+**Complete** means the run finished. Check `passed` in `status.json` to see whether the full render and every evaluated passage met all applicable requirements. These scores are estimates. A pitched kick can obscure the bass detector, and overlapping instruments can confuse transcription. The engine uses a single tempo grid and routes the editable instruments into five musical stems for grading.
 
 [Read the workflow and scoring details →](docs/workflow.md)
 
@@ -120,7 +129,7 @@ The grader evaluates up to **36 measures and 10 quality gates**. It chooses pass
 python -m unittest discover -s . -p "test_*.py" -v
 ```
 
-Set `BTT_INTEGRATION=1` before running the suite to include a four-pass test that interrupts and resumes after a replacement, then checks replay and export. It needs Wavelength.
+Set `BTT_INTEGRATION=1` with Wavelength installed to exercise unattended and stepped sessions, independent instrument changes, interruption and resume, replay and export.
 
 Tests synthesize their own signals. Native integration tests require Wavelength and are skipped if the CLI is unavailable. The full suite has been exercised on Windows with Python 3.12, NumPy 2.3.5 and Wavelength 0.6.0.
 

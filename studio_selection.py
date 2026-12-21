@@ -24,6 +24,7 @@ def listen(folder, wl, scratch, bank, clips, progress):
     """Measure the same events for every option. Require coverage of both phrases."""
     results={r:[] for r in bank}
     for role,choices in bank.items():
+        family=choices[0].get('role',role) if choices else role
         eligible=[(j,c) for j,c in enumerate(clips) if c['notes'][role]
                   and rms(c['reference'][role])>1e-7]
         rows=[dict(id=identity(role,i),name=spec['name'],kind=spec['kind'],
@@ -41,7 +42,7 @@ def listen(folder, wl, scratch, bank, clips, progress):
                     row['errors'].append(failures.get(key,'No audio'))
                     continue
                 try:
-                    test=compare(role,c['reference'][role],audio[key],notes,c['bpm'])
+                    test=compare(family,c['reference'][role],audio[key],notes,c['bpm'])
                     if not np.isfinite([test['gainDb'],test['loss']]).all() or test['gainDb']>30:
                         raise ValueError('Insufficient or invalid playback level')
                     row['trials'].append(dict(section=c['info']['section'],**test))
@@ -194,7 +195,8 @@ def evaluate_fx(wl,scratch,clips,picks,goals,progress):
         if 'kick' in dry:
             tracks.append(track('kick',picks['kick']['sound'],c['notes']['kick']))
         for k in dry:
-            for i,fx in enumerate(phase_options(k,c['bpm'],'kick' in dry)):
+            family=picks[k].get('role',k)
+            for i,fx in enumerate(phase_options(family,c['bpm'],'kick' in dry)):
                 key=f'{k}fx{i}'
                 tests[k].setdefault(key,dict(fx=fx,checks=[],errors=[]))
                 tracks.append(track(key,picks[k]['sound'],c['notes'][k],fx))
@@ -202,7 +204,8 @@ def evaluate_fx(wl,scratch,clips,picks,goals,progress):
         wet,failures,warnings=audition(wl,scratch,c['bpm'],c['info']['seconds'],tracks)
         for k in dry:
             ref,nn=c['reference'][k],c['notes'][k]
-            clean=compare(k,ref,dry[k],nn,c['bpm'])['loss']
+            family=picks[k].get('role',k)
+            clean=compare(family,ref,dry[k],nn,c['bpm'])['loss']
             for key,row in tests[k].items():
                 if key not in requested:
                     continue
@@ -219,7 +222,7 @@ def evaluate_fx(wl,scratch,clips,picks,goals,progress):
                     row['errors'].append('No measurable effect')
                     continue
                 try:
-                    after=compare(k,ref,v,nn,c['bpm'])['loss']
+                    after=compare(family,ref,v,nn,c['bpm'])['loss']
                     cost=context(mix-dry[k]+v,features[j],goals)['cost']
                     change=.60*(clean-after)+.40*(base-cost)
                     row['checks'].append(dict(section=c['info']['section'],gainDb=trim,

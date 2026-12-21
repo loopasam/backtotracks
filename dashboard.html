@@ -108,6 +108,7 @@ function header(){
  if(num(p.beats_per_bar))labels.push('<b>'+p.beats_per_bar+'</b> beats per bar');
  if(num(p.origin))labels.push('<b>'+Number(p.origin.toFixed(3))+' s</b> first beat');
  if(sections().length)labels.push('<b>'+sections().length+'</b> sections');
+ if(p.tracks)labels.push('Instrument tracks <b>'+Object.keys(p.tracks).length+'</b>');
  if(counts.length)labels.push(counts.map(([k,n])=>safe(human(k))+' <b>'+n+'</b>').join(' · '));
  $('plan').innerHTML=labels.map(l=>'<span>'+l+'</span>').join('');
  $('rail').innerHTML=sections().map((x,i)=>'<button data-section="'+i+'" class="'+(x.holdout?'held':'')+'" style="flex-grow:'+Math.max(.01,x.end-x.start||1)+'" aria-label="'+safe((x.label||'Section '+(i+1))+' at '+time(x.start))+'" title="'+safe(x.label)+' · '+time(x.start)+'–'+time(x.end)+(x.holdout?' · Held out':'')+'">'+safe(x.label||i+1)+'</button>').join('');
@@ -256,12 +257,17 @@ function tables(p){
  const sound=p?.sound,prior=ps.find(row=>row.id===p?.parent)?.sound;
  $('soundPanel').hidden=!sound;
  if(sound){
-  $('soundPass').textContent='Pass '+p.id+' · '+(p===pick?'Selected':p.accepted?'Accepted':'Rolled back');
-  const rows=['lead','pad','bass','kick','snare','hats'].filter(k=>sound.ids[k]).map(k=>{
-   const changed=prior&&prior.ids[k]!==sound.ids[k];
-   return '<tr><td>'+k[0].toUpperCase()+k.slice(1)+'</td><td class="copy">'+safe(sound.names[k])+'</td><td class="copy">'+safe(prior?.names[k]||'—')+'</td><td>'+(changed?tag('Changed','purple'):prior?'Kept':'Initial')+'</td></tr>';
+  const current=Object.keys(sound.names), previous=Object.keys(prior?.names||{});
+  const entry=(map,k)=>map&&Object.hasOwn(map,k)?map[k]:undefined;
+  $('soundPass').textContent='Pass '+p.id+' · '+current.length+(current.length===1?' track':' tracks')+' · '+(p===pick?'Selected':p.accepted?'Accepted':'Rolled back');
+  const rows=[...new Set([...current,...previous])].map(k=>{
+   const part=entry(state.plan?.tracks,k);
+   const detail=part?'<small>'+safe(part.reason)+' · '+safe(part.notes)+' notes in score</small>':'';
+   const changed=prior&&(entry(prior.ids,k)!==entry(sound.ids,k)||entry(prior.names,k)!==entry(sound.names,k));
+   const action=!prior?'Initial':!current.includes(k)?tag('Removed'):!previous.includes(k)?tag('Added','purple'):changed?tag('Changed','purple'):'Kept';
+   return '<tr><td>'+safe(k[0].toUpperCase()+k.slice(1))+detail+'</td><td class="copy">'+safe(entry(sound.names,k)||'—')+'</td><td class="copy">'+safe(entry(prior?.names,k)||'—')+'</td><td>'+action+'</td></tr>';
   });
-  $('sounds').innerHTML=table(['Part','This pass','Parent sound','Change'],rows);
+  $('sounds').innerHTML=table(['Track','This pass','Parent sound','Change'],rows);
   const count=arr(sound.skipped).length;
   $('soundWarnings').textContent=count?'Unavailable sound combinations skipped before grading · '+count:'';
  }

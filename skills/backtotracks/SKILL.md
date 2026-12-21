@@ -9,11 +9,14 @@ Run commands from the BackToTracks checkout. If this installation includes `loca
 
 ## Choose the operation
 
+- To inspect a source arrangement without launching production, run `python arrangement.py --source SOURCE`. Optional `--bpm` and `--meter` hints should match the planned run. This prints the proposed parts and their note counts without choosing sounds.
 - For a capabilities question or setup only, inspect `python wavelength_tools.py --run INVENTORY` or `python studio.py --verify --out INVENTORY`. Omit `--run` for the cached registry. These need no song. A saved inventory chooses no sounds.
 - For an authorized new reconstruction, use one source, two or three production references, an empty output folder and the requested pass budget. Start the machine-controlled session with `python reproduce.py --step --source SOURCE --references REF1 REF2 --out RUN --max-passes 7 --inventory INVENTORY`. Omit the inventory for factory and generated sounds. Count the baseline as pass one. For a live monitor across steps use `python serve.py RUN` in a separate process.
 - For an existing run inspect `python orchestrate.py RUN`. Continue only within the user's scope. A preview, inspection, test, or request for advice grants no permission to render a song. Use synthetic inputs for software tests.
 
 ## Make a decision
+
+Read `trackCount`, `roles`, `orchestration` and `tracks` from the current overview. A role may have multiple tracks or be absent. Target the exact inferred track ID for instrument changes and use its own `choices` list. Added layers inherit the source track's grading role. The shared stem scores describe the whole role, so inspect individual parts before changing them.
 
 1. Use the current winner, `next`, training losses, failed gates and reference targets. Higher loss means a weaker fit. Use `python orchestrate.py RUN --evidence bassWeight` (or another metric) for the direction and magnitude of a difference. Use only training feedback for decisions. Keep full-song reports and reserved passages out of optimization.
 2. Inspect `--job` for exact notes, routing and current controls. Look up the installed format with `python wavelength_tools.py --run RUN --detail` or `--docs effects --section Automation`. For a trusted plug-in use `--run RUN --plugin NAME --search TEXT` to resolve units and writable parameters. A listed plug-in does not guarantee working presets.

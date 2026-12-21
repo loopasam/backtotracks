@@ -8,12 +8,14 @@
 | --- | --- | --- |
 | Source song | Beat grid, sections, notes, phrasing, local energy and tone | `plan.json` |
 | Two or three mix references | Spectral ranges, low-frequency distribution, sustain and target loudness | `targets.json` |
-| Studio inventory and generated instruments | New MIDI performance and six optional instrument tracks routed to five buses | `Wavelength/choices.json`, `Wavelength/job.json` |
+| Studio inventory and generated instruments | New MIDI performance on a song-dependent number of tracks routed to five musical buses | `Wavelength/choices.json`, `Wavelength/job.json` |
 | Rendered mix and six stems | Corrections, integrity checks, scoring and selection | `passes/<n>/` |
 
 [Input staging](../session.py) verifies file hashes and writes working copies as 48 kHz stereo PCM. [Transcription](../analysis.py) estimates one clock for the entire recording and assigns notes to lead, pad, bass, drums and hats. A pickup or a ringing tail can make the first and last passages longer or shorter than four bars.
 
-[Instrument selection](../studio_auditions.py) compares sounds using estimated guides from training material. Wavelength plays the selected instruments and exports MIDI. The reference recordings supply measurements and are excluded from the performance.
+[Adaptive orchestration](orchestration.md#adaptive-tracks) assigns every normalized note to one track. `plan.json` records note indices within each part, track names, character and the measurements behind each split. For overlapping pitched tracks, the audition guide divides energy by note timing and harmonic frequencies. Percussion guides use proximity to each hit. These guides are estimates.
+
+[Instrument selection](../studio_auditions.py) compares sounds using those training guides. The main kick and bass are checked together with other instruments playing in context. Wavelength plays the selected instruments and exports MIDI. The reference recordings supply measurements and are excluded from the performance.
 
 ## What the loop can change
 

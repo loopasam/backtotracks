@@ -163,9 +163,13 @@ def automatic(folder,rows,feedback):
     """Leave budget for sound changes and linked DSP, and rotate native hypotheses."""
     from native_policy import suggest
     parent=next(r for r in reversed(rows) if r['accepted'])
-    job=load(project(folder,parent['sound']['project'])/'job.json')
+    path=project(folder,parent['sound']['project'])
+    job=load(path/'job.json')
     attempt=sum(r['sound'].get('automatic',False) for r in rows)
-    patch=suggest(job,feedback,attempt)
+    if 'orchestrationVersion' in load(folder/'inputs.json'):
+        patch=suggest(job,feedback,attempt,roles=load(path/'choices.json')['roles'])
+    else:
+        patch=suggest(job,feedback,attempt)
     if patch:
         return {**patch,'pass':len(rows)+1,'parent':parent['id']}
 

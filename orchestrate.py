@@ -60,7 +60,10 @@ def describe(folder):
              for k,opts in bank.items()}
     history=[dict(number=r['id'],parent=r['parent'],accepted=r['accepted'],
                   change=r['change'],loss=r['trainingLoss'],kind=r['sound']['kind']) for r in rows]
-    capture=load(current/'choices.json')['capture']
+    selected=load(current/'choices.json')
+    capture=selected['capture']
+    layout=load(folder/'plan.json').get('orchestration',{}).get('tracks',{})
+    routing=selected.get('roles',{k:k for k in tracks})
     result=dict(finished=state['finished'],stop=reason,budget=limit,selected=winner['id'],
                 next=None if reason else {'pass':len(rows)+1,'parent':winner['id']},
                 history=history,targets=TARGETS,training=training_feedback(winner['training']),
@@ -68,6 +71,9 @@ def describe(folder):
                           for s in winner['training']],
                 referenceTargets={k:v for k,v in targets.items() if k not in ('reserved','referenceFiles','scores')},
                 job={k:v for k,v in job.items() if k!='tracks'},tracks=tracks,choices=options,
+                trackCount=len(tracks),roles=routing,
+                orchestration={name:{k:v for k,v in row.items() if k!='indices'}
+                               for name,row in layout.items() if name in tracks},
                 assigned=winner['sound']['ids'],finish=winner['sound'].get('finish','linked'),
                 mixPasses=winner['sound']['mixes'],warnings=capture['warnings'],
                 midiOmissions=capture.get('midiOmissions',[]))

@@ -15,11 +15,13 @@ def _different(before, patch):
         else before[k] != v) for k, v in patch.items())
 
 
-def suggest(job, feedback, attempt):
+def suggest(job, feedback, attempt, roles=None):
     """Propose one native job edit, based only on the parent and training feedback.
 
     attempt counts automatic native trials, starting at zero. Rotate across
     the ranked alternatives, including on rollback to an identical parent.
+    A track-to-role map lets split instruments share evidence but keep their
+    own settings. Omit it to replay a legacy six-part policy.
     """
     if type(attempt) is not int or attempt < 0:
         raise ValueError('Expected a nonnegative native attempt')
@@ -32,6 +34,19 @@ def suggest(job, feedback, attempt):
         return None
     trials = []
 
+    def members(role):
+        if roles is None:
+            return [role] if role in active else []
+        return sorted((k for k in active if roles.get(k, k) == role
+                       and active[k]['plugin'] != 'builtin:audio'), key=lambda k: (k != role, k))
+
+    def preferred(*families):
+        for family in families:
+            names = members(family)
+            if names:
+                return names
+        return []
+
     def add(change, metrics, checks, tracks=None, top=None):
         # The largest error drives the test. Corroborating metrics break ties.
         values = [max(0., min(1., losses.get(m, 0.))) for m in metrics]
@@ -42,85 +57,94 @@ def suggest(job, feedback, attempt):
         if priority and (tracks or top and _different(job, top)):
             trials.append((priority, dict(change=change, tracks=tracks, job=top or {})))
 
-    def insert(role, effect, change, metrics, checks=()):
-        if role not in active:
-            return
-        chain = active[role].get('fx', [])
+    def insert(name, effect, change, metrics, checks=()):
+        chain = active[name].get('fx', [])
         # Do not keep stacking the same treatment, or turn on bypassed inserts.
         for old in chain:
             if old.get('type') == effect['type']:
                 if old['type'] != 'eq' or any(
                         b['type'] == effect['bands'][0]['type'] for b in old.get('bands', [])):
                     return
-        add(change, metrics, checks, {role: dict(fx=[*chain, effect])})
+        add(change, metrics, checks, {name: dict(fx=[*chain, effect])})
 
-    bass = 'bass' if 'bass' in active else 'kick'
-    if 'kick' in active and active['kick'].get('notes'):
-        insert('bass', dict(type='duck', trigger='kick', depth=2, attack=4, hold=18, release=105),
-               'Make room for the kick with a short bass duck',
-               ('interplay', 'separation', 'attack'), ('kick',))
-    for delta in (1.5, -1.5):
-        insert(bass, dict(type='eq', bands=[dict(type='lowshelf', freq=112, gain=delta)]),
-               f'Test {bass} weight below 112 Hz ({delta:+g} dB)',
-               ('bassWeight', 'bass', 'bassCharacter'), ('lowBalance',))
-    insert('kick', dict(type='compressor', threshold=-23, ratio=2, attack=18,
-                        release=90, mix=.45, match='static'),
-           'Preserve the kick attack while controlling its tail',
-           ('transients', 'attack', 'drums'), ('kick',))
+    for trigger in members('kick'):
+        if not active[trigger].get('notes'):
+            continue
+        for bass in members('bass'):
+            insert(bass, dict(type='duck', trigger=trigger, depth=2, attack=4, hold=18, release=105),
+                   f'Make room for the {trigger} with a short {bass} duck',
+                   ('interplay', 'separation', 'attack'), ('kick',))
+    for bass in preferred('bass', 'kick'):
+        for delta in (1.5, -1.5):
+            insert(bass, dict(type='eq', bands=[dict(type='lowshelf', freq=112, gain=delta)]),
+                   f'Test {bass} weight below 112 Hz ({delta:+g} dB)',
+                   ('bassWeight', 'bass', 'bassCharacter'), ('lowBalance',))
+    for kick in members('kick'):
+        insert(kick, dict(type='compressor', threshold=-23, ratio=2, attack=18,
+                          release=90, mix=.45, match='static'),
+               f'Preserve the {kick} attack while controlling its tail',
+               ('transients', 'attack', 'drums'), ('kick',))
 
     # Keep the pitch, duration, event count and written rhythms intact.
-    for role in ('hats', 'snare', 'bass'):
-        if role in active and active[role].get('notes'):
+    for family in ('hats', 'snare', 'bass'):
+        available = [k for k in members(family) if active[k].get('notes')]
+        for name in available:
             inherited = job.get('groove', {}).get('lay', 0.)
-            lay = active[role].get('groove', {}).get('lay', inherited)
+            lay = active[name].get('groove', {}).get('lay', inherited)
             for offset in (.012, -.012):
                 if abs(lay + offset) <= .04:
-                    add(f'Test {role} timing ({offset:+g} beat)', ('groove', 'micro'), (),
-                        {role: dict(groove=dict(lay=round(lay + offset, 5)))})
+                    add(f'Test {name} timing ({offset:+g} beat)', ('groove', 'micro'), (),
+                        {name: dict(groove=dict(lay=round(lay + offset, 5)))})
+        if available and roles is None:
             break
 
-    for role in ('lead', 'pad', 'bass'):
-        t = active.get(role)
-        if not t:
-            continue
-        synth = t['plugin'] == 'builtin:synth'
-        if synth or (t['plugin'] == 'builtin:sampler' and not t['sampler'].get('oneShot')):
-            onset, tail = {'lead': (.006, .19), 'pad': (.048, .42), 'bass': (.004, .09)}[role]
-            envelope = dict(attack=onset, release=tail)
-            patch = dict(synth=dict(amp=envelope)) if synth else dict(sampler=envelope)
-            metric = dict(lead='articulation', pad='fullness', bass='bassCharacter')[role]
-            add(f'Shape {role} attack and release', (metric, 'envelope'), (), {role: patch})
-        if synth and role == 'lead' and 'cutoff' not in t.get('automation', {}).get('params', {}):
-            cutoff = dict(value=4700, lfo=dict(rate='2/1', depth=.18, shape='sine'))
-            add('Vary lead filter brightness over eight beats', ('timbre', 'instruments', 'micro'),
-                (), {role: dict(automation=dict(params=dict(cutoff=cutoff)))})
+    for role, metric, onset, tail in [('lead', 'articulation', .006, .19),
+                                      ('pad', 'fullness', .048, .42),
+                                      ('bass', 'bassCharacter', .004, .09)]:
+        for name in members(role):
+            t = active[name]
+            synth = t['plugin'] == 'builtin:synth'
+            if synth or (t['plugin'] == 'builtin:sampler' and not t['sampler'].get('oneShot')):
+                envelope = dict(attack=onset, release=tail)
+                patch = dict(synth=dict(amp=envelope)) if synth else dict(sampler=envelope)
+                add(f'Shape {name} attack and release', (metric, 'envelope'), (), {name: patch})
+            if synth and role == 'lead' and 'cutoff' not in t.get('automation', {}).get('params', {}):
+                cutoff = dict(value=4700, lfo=dict(rate='2/1', depth=.18, shape='sine'))
+                add(f'Vary {name} filter brightness over eight beats', ('timbre', 'instruments', 'micro'),
+                    (), {name: dict(automation=dict(params=dict(cutoff=cutoff)))})
 
     # Preserve other automation, including existing user-authored gain rides.
-    for role in ('lead', 'pad', 'hats', 'snare'):
-        if role in active and 'gain' not in active[role].get('automation', {}):
+    for family in ('lead', 'pad', 'hats', 'snare'):
+        available = [k for k in members(family) if 'gain' not in active[k].get('automation', {})]
+        for name in available:
             swell = dict(value=0, lfo=dict(rate='1/1', depth=.7, shape='sine'))
-            add(f'Test a gentle {role} volume swell', ('energy', 'tension', 'progression', 'accents'),
-                ('drop',), {role: dict(automation=dict(gain=swell))})
+            add(f'Test a gentle {name} volume swell', ('energy', 'tension', 'progression', 'accents'),
+                ('drop',), {name: dict(automation=dict(gain=swell))})
+        if available and roles is None:
             break
 
-    sustained = next((k for k in ('pad', 'lead', 'bass') if k in active), None)
-    if sustained:
+    for sustained in preferred('pad', 'lead', 'bass'):
         insert(sustained, dict(type='saturate', drive=5., mix=.32, match='static'),
                f'Add level-matched harmonics to {sustained}',
                ('richness', 'harmony', 'fullness'), ('sustain',))
-    for delta in (1.25, -1.25):
-        insert('lead', dict(type='eq', bands=[dict(type='highshelf', freq=2700, gain=delta)]),
-               f'Test lead presence above 2.7 kHz ({delta:+g} dB)',
-               ('timbre', 'melody', 'stemBalance', 'balance'), ('toneRange', 'lead'))
+    for lead in members('lead'):
+        for delta in (1.25, -1.25):
+            insert(lead, dict(type='eq', bands=[dict(type='highshelf', freq=2700, gain=delta)]),
+                   f'Test {lead} presence above 2.7 kHz ({delta:+g} dB)',
+                   ('timbre', 'melody', 'stemBalance', 'balance'), ('toneRange', 'lead'))
 
-    pan = {role: dict(pan=position) for role, position in [('hats', .14), ('pad', -.1)]
-           if role in active and 'pan' not in active[role].get('automation', {})
-           and abs(active[role].get('pan', 0)) < .18}
+    pan = {k: dict(pan=position if i % 2 == 0 else -position)
+           for role, position in [('hats', .14), ('pad', -.1)]
+           for i, k in enumerate(members(role))
+           if 'pan' not in active[k].get('automation', {}) and abs(active[k].get('pan', 0)) < .18}
     if 'phase' not in gates:
-        add('Place ' + ' and '.join(pan) + ' in the stereo image', ('stereo', 'separation'), (), pan)
+        parts = ' and '.join(pan)
+        if len(parts)>145:
+            parts = f'{len(pan)} tracks'
+        add('Place ' + parts + ' in the stereo image', ('stereo', 'separation'), (), pan)
     buses = job.get('buses', [])
-    sends = {k: dict(sends={'Ambience': db}) for k, db in
-             [('lead', -20), ('pad', -18), ('snare', -22)] if k in active}
+    sends = {k: dict(sends={'Ambience': db}) for role, db in
+             [('lead', -20), ('pad', -18), ('snare', -22)] for k in members(role)}
     if sends and not any(t['name'] == 'Ambience' for t in [*job['tracks'], *buses]):
         room = dict(name='Ambience', fx=[dict(type='reverb', mix=1, decay=1.3, highpass=240)])
         add('Test a shared short reverb return', ('depth', 'density', 'transitions'), (), sends,

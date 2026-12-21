@@ -411,7 +411,7 @@ def _pcm24(path, x):
         w.writeframes(raw.tobytes())
 
 
-def _multisample(media, role, rows, cfg, seed, training_keys):
+def _multisample(media, role, rows, cfg, seed, training_keys, *, track=None):
     """Use one stereo sample per played pitch and velocity layer.
 
     Adjacent regions meet at key midpoints, so notes added by hand will
@@ -425,6 +425,7 @@ def _multisample(media, role, rows, cfg, seed, training_keys):
     zones = []
     scale = []
     root_index = ROLES.index(role)
+    prefix = track or role
     for i, key in enumerate(keys):
         low = 0 if i == 0 else (keys[i-1]+key)//2+1
         high = 127 if i+1 == len(keys) else (key+keys[i+1])//2
@@ -432,14 +433,14 @@ def _multisample(media, role, rows, cfg, seed, training_keys):
         for soft, begin, end in ((True, 1, 78), (False, 79, 127)):
             rng = np.random.default_rng([seed, root_index, key, 7])
             v = _voice(cfg, key, seconds, soft, rng)
-            name = f"{role}-{key:03d}-{'soft' if soft else 'bright'}.wav"
+            name = f"{prefix}-{key:03d}-{'soft' if soft else 'bright'}.wav"
             _pcm24(media/name, v)
             zones.append(f"<region> sample={name} pitch_keycenter={key} lokey={low} hikey={high} "
                          f"lovel={begin} hivel={end} amp_veltrack=65 ampeg_attack=0 "
                          f"ampeg_release={cfg['release']} note_polyphony=1")
             if not soft and key in training_keys:
                 scale.append(float(_components(v, .025, .102, [_freq(key)])[0]))
-    name = f"{role}.sfz"
+    name = f"{prefix}.sfz"
     (media/name).write_text("\n".join(zones)+"\n", encoding="ascii")
     return dict(sfz=f"media/{name}", retrigger="cut"), float(np.median(scale)) if scale else .45
 

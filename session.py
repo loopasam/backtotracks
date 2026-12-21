@@ -32,6 +32,8 @@ def stage(folder,source,refs,ffmpeg=None,bpm=None,meter=None,pass_limit=None):
         manifest['passLimit']=pass_limit
     if (folder/'inventory.json').is_file():
         manifest['inventoryHash']=digest(folder/'inventory.json')
+        # Opt in at staging so older saved projects replay with their original score.
+        manifest['orchestrationVersion']=1
     dump(folder/'inputs.json',manifest)
     live.update('Inputs','Audio snapshot complete. Only the source and professional recordings enter the analysis.',references=names)
     return manifest
@@ -67,21 +69,34 @@ def training_grid(plan,duration):
         for j in range(min(len(windows)-1,2),len(windows),4):windows[j]['holdout']=True
     return windows
 
-def transcribe(folder):
+def performance(x,bpm,meter,version=None):
+    """Share transcription and training boundaries between preview and production."""
     from analysis import analyze
-    x,_,m=unstage(folder)
-    live=Status(folder)
-    live.update('Analysis','Fitting pulse, meter, downbeat, sections and instrument notes from the stereo WAV.')
-    plan=analyze(x,m['bpm'],m['beats_per_bar'])
+    plan=analyze(x,bpm,meter)
     require(set(plan['notes'])==set(ROLES) and sum(map(len,plan['notes'].values()))>0,'No instrument notes recovered')
     plan['structure']=plan['sections']
     plan['sections']=training_grid(plan,len(x)/SR)
+    if version is not None:
+        require(version==1,'Unknown orchestration version')
+        import arrangement
+        arrangement.attach(x,plan)
+    return plan
+
+def transcribe(folder):
+    x,_,m=unstage(folder)
+    live=Status(folder)
+    live.update('Analysis','Fitting pulse, meter, downbeat, sections and instrument notes from the stereo WAV.')
+    plan=performance(x,m['bpm'],m['beats_per_bar'],m.get('orchestrationVersion'))
     counts={k:len(v) for k,v in plan['notes'].items()}
     plan['counts']=counts
     plan['analyzerHash']=digest(HERE/'analysis.py')
     dump(folder/'plan.json',plan)
-    meta={k:v for k,v in plan.items() if k not in ('notes','diagnostics')}
+    meta={k:v for k,v in plan.items() if k not in ('notes','diagnostics','orchestration')}
+    if 'orchestration' in plan:
+        import arrangement
+        meta['tracks']=arrangement.summary(plan['orchestration'])
     meta['warnings']=plan.get('diagnostics',{}).get('warnings',[])
     meta['confidence']=plan.get('diagnostics',{}).get('confidence')
-    live.update('Transcription',f"{plan['bpm']:.2f} BPM · {plan['beats_per_bar']}/4 · {sum(counts.values())} note events. Performance map saved.",plan=meta)
+    tracks=f" · {len(meta['tracks'])} instrument tracks" if 'tracks' in meta else ''
+    live.update('Transcription',f"{plan['bpm']:.2f} BPM · {plan['beats_per_bar']}/4 · {sum(counts.values())} note events{tracks}. Performance map saved.",plan=meta)
     return plan

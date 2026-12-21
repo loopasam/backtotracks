@@ -32,7 +32,9 @@ Verification checks the saved catalog checksum, Wavelength binary and existence 
 
 ## Using this inventory in production
 
-Pass `--inventory runs/inventory` to a new production run. The controller snapshots the verified inventory into the private run directory. Without this flag it uses factory presets, built-in drums and synthesized samples. Only the production command has access to a song.
+Pass `--inventory runs/inventory` to a new production run. The controller snapshots the verified inventory into the private run directory. Without this flag it uses factory presets, built-in drums and synthesized samples. You can [preview the track layout](orchestration.md#adaptive-tracks) independently of the inventory.
+
+Each inferred track gets its own shortlist. The search uses the track's character to prioritize relevant candidates such as plucks for a short part or strings for a sustained part. The audition then measures how well each candidate fits that track's training audio. A second lead or a second hi-hat can change sounds independently.
 
 The [audition code](../studio_auditions.py) constructs a bounded shortlist per part, checks each candidate against identical training excerpts and verifies playback of the required MIDI keys. It excludes failed playback entries, checks actual kit maps against the keys the score uses, and can assemble kits from matching families of one-shots. Where two drum articulations share a file the map records that alias. A missing note in a mapped kit remains missing.
 

@@ -9,7 +9,7 @@ import numpy as np
 
 from common import ROLES, SR, db, gain, require, rms
 from instruments import _clean, _json, _wav
-from studio_plan import PITCHED, ROLES as PARTS, parts
+from studio_plan import PITCHED, ROLES as PARTS, parts, roles as plan_roles
 from studio_probe import _dependencies, _environment
 from studio_selection import track
 
@@ -33,23 +33,34 @@ def _check_sound(sound, events):
                     f'Expected absolute path to a local studio asset: {asset}')
 
 
-def _tracks(notes, picks, bpm):
-    events = parts({'notes':notes})
-    active = [k for k in PARTS if events[k]]
-    require(active and set(active) == set(picks), 'Studio must match all active roles')
+def _tracks(plan, picks):
+    bpm = plan['bpm']
+    events = parts(plan)
+    roles = plan_roles(plan)
+    active = [k for k in roles if events[k]]
+    require(active and set(active) == set(picks), 'Studio must match all active tracks')
+    # Preserve the original three melodic channels and GM percussion. Separate
+    # pitched splits can sustain the same key independently after MIDI export.
+    extra = iter(i for i in range(len(PITCHED), 16) if i != 9)
     tracks = {}
-    for role in active:
-        pick = picks[role]
+    for name in active:
+        role = roles[name]
+        pick = picks[name]
         require(isinstance(pick.get('name'), str) and pick['name'].strip(), 'Missing instrument name')
-        _check_sound(pick['sound'], events[role])
+        _check_sound(pick['sound'], events[name])
         fader = float(pick['gainDb'])
-        require(-60 <= fader <= 12, f'Invalid {role} fader')
-        channel = PITCHED.index(role) if role in PITCHED else 9
+        require(-60 <= fader <= 12, f'Invalid {name} fader')
+        channel = 9
+        if role in PITCHED:
+            channel = PITCHED.index(role) if name == role else next(extra, None)
+            require(channel is not None, 'Too many pitched tracks for separate MIDI channels')
         rows = [dict(key=n['key'], vel=n['velocity'], beat=n['start']*bpm/60,
-                     dur=n['duration']*bpm/60, channel=channel) for n in events[role]]
-        t = track(role, pick['sound'], rows, pick.get('fx', []))
-        t.update(gain=fader, pan=0., harmony=role in PITCHED)
-        tracks[role] = t
+                     dur=n['duration']*bpm/60, channel=channel) for n in events[name]]
+        t = track(name, pick['sound'], rows, pick.get('fx', []))
+        pan = plan.get('orchestration', {}).get('tracks', {}).get(name, {}).get('pan', 0.)
+        require(-1 <= pan <= 1, 'Invalid track pan')
+        t.update(gain=fader, pan=pan, harmony=role in PITCHED)
+        tracks[name] = t
     return _dependencies(active, tracks)
 
 
@@ -89,7 +100,7 @@ def _native(wl, directory, tracks, *, controlled=False):
         return report
 
 
-def _capture(directory, frames, tracks, report):
+def _capture(directory, frames, tracks, report, roles=None):
     items = report.get('tracks') or []
     if (report.get('sampleRate') != SR or report.get('dropouts')
             or [r.get('name') for r in items] != [t['name'] for t in tracks]):
@@ -104,14 +115,16 @@ def _capture(directory, frames, tracks, report):
         raise RuntimeError('Silent native mix')
     buses = {role: np.zeros_like(mix) for role in ROLES}
     for i, (t, item) in enumerate(zip(tracks, items), 1):
-        role = t['name']
-        file = out/'stems'/f'{i:02d}-{role}.wav'
+        name = t['name']
+        role = roles[name] if roles is not None else name
+        slug = re.sub('-+', '-', name).rstrip('-')
+        file = out/'stems'/f'{i:02d}-{slug}.wav'
         if (item.get('notes') != len(t['notes'])
                 or (directory/item.get('file', '')).resolve() != file):
-            raise RuntimeError(f'Invalid {role} capture')
+            raise RuntimeError(f'Invalid {name} capture')
         x = _wav(file, frames)
         if np.max(np.abs(x)) <= 1.e-7:
-            raise RuntimeError(f'Silent {role} instrument')
+            raise RuntimeError(f'Silent {name} instrument')
         buses['drums' if role in ('kick','snare') else role] += x*gain(t['gain'])
     # The files are post-insert, pre-fader. Recover the shared normalization
     # from the native float mix because Wavelength rounds its JSON gain to 0.1 dB.
@@ -134,7 +147,7 @@ def _capture(directory, frames, tracks, report):
 def base_job(source, plan, picks):
     """Build the native instrument job from the score, including any pickup."""
     bpm, meter, origin, notes, _ = _clean(source, plan, {})
-    tracks = _tracks(notes, picks, bpm)
+    tracks = _tracks(dict(plan, notes=notes, bpm=bpm), picks)
     # Wavelength rounds fractional durations upward to a whole frame.
     job = dict(tempo=bpm, sampleRate=SR, timeSignature=[meter,4], leadIn=0, tail=0,
                blockSize=512, length=(len(source)-.01)/SR, normalize=-3., tracks=tracks)
@@ -159,17 +172,24 @@ def render(directory: Path, source, plan, wl: Path, picks: dict) -> dict:
     """Export the initial instrument project, MIDI and five buses plus residual."""
     job = base_job(source, plan, picks)
     tracks = job['tracks']
+    if any(t['pan'] for t in tracks):
+        # Record host pan law with post-fader monitors, just like native edits.
+        return render_job(directory, source, plan, wl, picks, job, plan_roles(plan))
     wl, directory = _prepare(wl, directory)
     _json(directory/'job.json', job)
     report = _native(wl, directory, tracks)
-    stems, capture = _capture(directory, len(source), tracks, report)
+    roles = plan_roles(plan) if 'orchestration' in plan else None
+    stems, capture = _capture(directory, len(source), tracks, report, roles)
     voices = {k:row['name'] for k,row in picks.items()}
     gains = {t['name']:t['gain'] for t in tracks}
-    _json(directory/'choices.json', dict(
+    choices = dict(
         version=1, method='Selected studio', sampleRate=SR, frames=len(source), tempo=job['tempo'],
         beatsPerBar=job['timeSignature'][0], origin=float(plan['origin']), choices=picks,
         gains=gains, capture=capture,
-        settings=dict(voices=voices, gains=gains)))
+        settings=dict(voices=voices, gains=gains))
+    if roles is not None:
+        choices['roles'] = roles
+    _json(directory/'choices.json', choices)
     return stems
 
 

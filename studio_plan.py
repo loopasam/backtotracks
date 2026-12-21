@@ -1,5 +1,6 @@
 """Project requirements, training-only audition material and generated alternatives."""
 from pathlib import Path
+import re
 import numpy as np
 
 from common import SR, require, rms, db, TARGETS
@@ -13,11 +14,46 @@ PITCHED = ROLES[:3]
 DRUM_KEYS = {'kick':{35,36}, 'snare':{38,40}, 'hats':{42,44,46}}
 
 
-def parts(plan):
+def base_parts(plan):
     rows = plan['notes']
     return {**{k:rows[k] for k in ('lead','pad','bass','hats')},
             'kick':[n for n in rows['drums'] if n['key'] in (35,36)],
             'snare':[n for n in rows['drums'] if n['key'] not in (35,36)]}
+
+
+def roles(plan):
+    """Each independent instrument routes to one of the six performance roles."""
+    if 'orchestration' not in plan:
+        return {k:k for k in ROLES}
+    layout=plan['orchestration']
+    require(layout.get('version')==1 and 0<len(layout['tracks'])<=64,'Invalid orchestration')
+    result={}
+    for name,row in layout['tracks'].items():
+        role=row['role']
+        require(role in ROLES and re.fullmatch('[a-z][a-z0-9-]{0,30}',name)
+                and (name==role or name.startswith(role+'-')), 'Invalid track role or name')
+        result[name]=role
+    require(set(result.values())<=result.keys(),'Missing base track')
+    return result
+
+
+def parts(plan):
+    """Resolve a disjoint, exhaustive partition of the original performance."""
+    base=base_parts(plan)
+    if 'orchestration' not in plan:
+        return base
+    result={}
+    used={k:set() for k in ROLES}
+    for name,role in roles(plan).items():
+        ids=plan['orchestration']['tracks'][name]['indices']
+        require(isinstance(ids,list) and ids and
+                all(type(i) is int and 0<=i<len(base[role]) for i in ids)
+                and ids==sorted(set(ids)) and used[role].isdisjoint(ids),
+                'Invalid or repeated note in '+name)
+        used[role].update(ids)
+        result[name]=[base[role][i] for i in ids]
+    require(all(len(used[k])==len(v) for k,v in base.items()),'Incomplete track assignment')
+    return result
 
 
 def excerpt(notes, start, end, bpm):
@@ -50,11 +86,12 @@ def windows(plan, source):
             clip=source[round(start*SR):round(end*SR)]
             if len(clip)<SR or rms(clip)<1e-6:
                 continue
-            n={k:len(excerpt(notes[k],start,end,plan['bpm'])) for k in ROLES}
+            n={k:len(excerpt(v,start,end,plan['bpm'])) for k,v in notes.items()}
             if sum(n.values()):
                 rows.append(dict(section=i+1,start=start,end=end,seconds=len(clip)/SR,
                                  counts=n,levelDb=round(float(db(rms(clip))),3)))
-                break
+                if 'orchestration' not in plan or b-a<=length+1/SR:
+                    break
     require(rows,'No usable non-reserved passage')
     def active(w):
         return {k for k,v in w['counts'].items() if v}
@@ -88,6 +125,43 @@ def _percussion(drums,kick,snare,bpm):
     return [drums*(w/np.maximum(total,.015))[:,None] for w in weights]
 
 
+def _guides(audio, role, tracks, bpm):
+    """Divide one guide among active tracks without assigning the full signal twice.
+
+    Use onset envelopes for percussion. For simultaneous pitched parts, apportion
+    each frequency bin by proximity to the played notes and their harmonics.
+    """
+    active={k:v for k,v in tracks.items() if v}
+    if len(tracks)==1:
+        return {next(iter(tracks)):audio}
+    result={k:np.zeros_like(audio) for k in tracks if k not in active}
+    if len(active)<=1:
+        return {**result,**{k:audio for k in active}}
+    if role not in PITCHED:
+        require(len(active)==2,'Expected at most two percussion voices per role')
+        return {**result,**dict(zip(active,_percussion(audio,*active.values(),bpm)))}
+    require(len(active)<=3,'Expected at most three pitched voices per role')
+    events=[[(n['beat']*60/bpm,(n['beat']+n['dur'])*60/bpm,n['key'],n['vel'])
+             for n in notes] for notes in active.values()]
+
+    def masks(z,t,f):
+        weights=[]
+        for group in events:
+            w=separate4._ridge(group,t,f,role=='bass')
+            # Unpitched components and attack noise follow active durations.
+            envelope=np.zeros(len(t))
+            for a,b,_,vel in group:
+                distance=np.maximum(np.maximum(a-t,t-b),0.)
+                envelope=np.maximum(envelope,vel*np.exp(-distance/.055))
+            weights.append((.06+w)*np.maximum(envelope[:,None],1.e-10))
+        total=sum(weights)
+        return weights[0]/total,weights[1]/total
+
+    first,second=separate4._split(audio,4800,960,0,masks)
+    voices=[first,second,audio-first-second]
+    return {**result,**dict(zip(active,voices))}
+
+
 def prepare(plan,source,window):
     start,end=window['start'],window['end']
     clip=source[round(start*SR):round(end*SR)]
@@ -95,7 +169,13 @@ def prepare(plan,source,window):
     notes={k:excerpt(row,start,end,bpm) for k,row in parts(plan).items()}
     ref=separate4.separate(clip,bpm=bpm,origin=plan['origin']-start)
     drums=ref.pop('drums')
-    ref['kick'],ref['snare']=_percussion(drums,notes['kick'],notes['snare'],bpm)
+    routing=roles(plan)
+    by_role={role:{k:notes[k] for k in notes if routing[k]==role} for role in ROLES}
+    hits=[[n for group in by_role[r].values() for n in group] for r in ('kick','snare')]
+    ref['kick'],ref['snare']=_percussion(drums,*hits,bpm)
+    if 'orchestration' in plan:
+        ref={k:y for r,group in by_role.items() if group
+             for k,y in _guides(ref[r],r,group,bpm).items()}
     return dict(info=window,source=clip,reference=ref,notes=notes,bpm=bpm)
 
 
@@ -126,35 +206,45 @@ def requirements(plan, clips):
             fullRange=[full[0],full[-1]],requiredKeys=full,
             medianDurationMs=round(float(np.median([n['dur']*60000/plan['bpm'] for _,nn in used for n in nn]))) if used else None,
             estimatedLevelDb=round(float(np.median([db(max(1.e-9,rms(v))) for v,_ in used])),2) if used else None)
+        if 'orchestration' in plan:
+            track=plan['orchestration']['tracks'][role]
+            out[role].update(role=track['role'],character=track.get('character','default'))
     return out
 
 
 def generated(folder,plan,source):
-    """One source-conditioned fallback per role from the original local synthesizer."""
-    x,events,_,_=instruments._training(source,plan['notes'],plan['sections'])
+    """One training-conditioned fallback per track, with separate MIDI maps."""
+    active=parts(plan)
+    routing=roles(plan)
+    x,events,_,_=instruments._training(source,active,plan['sections'])
     media=Path(folder)/'generated'/'media'
     media.mkdir(parents=True)
     out={}
-    melodic=[n for k in PITCHED for n in events[k]]
-    active=parts(plan)
-    for k,rows in parts({'notes':events}).items():
-        if not rows and not active[k]:
+    melodic=[n for k,rows in events.items() if routing[k] in PITCHED for n in rows]
+    for k,rows in events.items():
+        if not active[k]:
             continue
-        if k in PITCHED:
-            data=instruments._observe_tone(x,rows,k,melodic)
-            cfg=instruments._pick_tone(k,data,None)
-            sampler,_=instruments._multisample(media,k,rows,cfg,1729,{n['key'] for n in rows})
+        role=routing[k]
+        if role in PITCHED:
+            data=instruments._observe_tone(x,rows,role,melodic)
+            cfg=instruments._pick_tone(role,data,None)
+            # Map all score keys and releases. Only training notes fit the timbre.
+            score=active[k] if 'orchestration' in plan else rows
+            sampler,_=instruments._multisample(media,role,score,cfg,1729,{n['key'] for n in rows},track=k)
             sampler['sfz']=str(media.parent/sampler['sfz'])
         else:
-            cfg,_,_=instruments._pick_drum(k,x,rows,None,1729)
+            cfg,_,_=instruments._pick_drum(role,x,rows,None,1729)
             files={}
-            for key in sorted(DRUM_KEYS[k] | {n['key'] for n in rows}):
+            for key in sorted(DRUM_KEYS[role] | {n['key'] for n in rows}):
                 p=media/f'{k}-{key}.wav'
-                instruments._pcm24(p,instruments._drum(k,cfg,1729,key))
+                instruments._pcm24(p,instruments._drum(role,cfg,1729,key))
                 files[str(key)]=str(p)
             sampler={'kit':files,'oneShot':True,'retrigger':'cut'}
         out[k]=dict(name='Generated '+cfg['name'],kind='generated',
                     sound={'plugin':'builtin:sampler','sampler':sampler},parameters=cfg)
-        if k not in PITCHED:
+        if 'orchestration' in plan:
+            meta=plan['orchestration']['tracks'][k]
+            out[k].update(role=role,character=meta.get('character','default'))
+        if role not in PITCHED:
             out[k]['kitId']='generated'
     return out

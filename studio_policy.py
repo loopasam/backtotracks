@@ -63,27 +63,34 @@ def _groups(drums, options, current):
 
 
 def proposals(feedback, current, choices, history):
-    """Return ordered {role: candidate_id} changes against the accepted parent.
+    """Return ordered {track: candidate_id} changes against the accepted parent.
 
     Pass only assessment.training_feedback and the chronological assignment
     history, including rejected trials. The neighborhood consists of isolated
     changes, known drum kits, and joint percussion alternatives by audition
     rank. Do not enumerate the product of every instrument in the catalog.
     """
-    if set(current) - set(EVIDENCE):
-        raise ValueError('Unknown instrument role')
-    roles = [k for k in PITCHED + DRUMS if k in current]
-    drums = [k for k in DRUMS if k in current]
+    # A split part has its own sound history, but shares the grader's role
+    # evidence. Earlier banks have only canonical names and no role field.
+    roles = {}
     options = {}
-    for k in roles:
+    for k in current:
         rows = choices.get(k, ())
+        role = rows[0].get('role', k) if rows else k
+        if role not in EVIDENCE or (k in EVIDENCE and k != role):
+            raise ValueError('Unknown or conflicting instrument role')
+        roles[k] = role
         ids = set()
         for row in rows:
             key = row['id']
+            if row.get('role', k) != role:
+                raise ValueError('Inconsistent instrument role for '+k)
             if not isinstance(key, str) or not key or key in ids or not isfinite(row['loss']):
                 raise ValueError('Invalid or duplicate candidate for '+k)
             ids.add(key)
         options[k] = sorted(rows, key=lambda row: row['loss'])
+    tracks = sorted(roles, key=lambda k: ((PITCHED+DRUMS).index(roles[k]), k != roles[k], k))
+    drums = [k for k in tracks if roles[k] in DRUMS]
 
     previous = [*history, current]
     if any(state.keys() != current.keys() or
@@ -91,11 +98,11 @@ def proposals(feedback, current, choices, history):
         raise ValueError('Expected complete studio assignments with string IDs')
 
     def key(state):
-        return tuple(state[k] for k in roles)
+        return tuple(state[k] for k in tracks)
 
     seen = {key(p) for p in previous}
-    urgency = {k: _urgency(feedback, k) for k in roles}
-    tested = {k: {p[k] for p in previous} for k in roles}
+    urgency = {k: _urgency(feedback, roles[k]) for k in tracks}
+    tested = {k: {p[k] for p in previous} for k in tracks}
     groups, singles = [], []
     for group, real_kit in _groups(drums, options, current):
         change = {k: r['id'] for k, r in group.items() if r['id'] != current[k]}
@@ -103,7 +110,7 @@ def proposals(feedback, current, choices, history):
             continue
         loss = sum(r['loss'] for r in group.values())/len(group)
         groups.append(((not real_kit, -len(group), -max(urgency[k] for k in change), loss), change))
-    for k in roles:
+    for k in tracks:
         alternatives = (row for row in options[k] if row['id'] != current[k])
         for i, row in enumerate(alternatives):
             cid = row['id']
@@ -123,11 +130,11 @@ def proposals(feedback, current, choices, history):
 
     kits = unseen(groups)
     individual = unseen(singles)
-    pitched = next((c for c in individual if next(iter(c)) in PITCHED), None)
-    drum = kits[0] if kits else next((c for c in individual if next(iter(c)) in DRUMS), None)
+    pitched = next((c for c in individual if roles[next(iter(c))] in PITCHED), None)
+    drum = kits[0] if kits else next((c for c in individual if roles[next(iter(c))] in DRUMS), None)
     # Reserve one early opportunity per family even when called again after
     # each trial. A lone hit does not consume an available multi-hit trial.
-    pitch_tried = any(len(tested[k]) > 1 for k in roles if k in PITCHED)
+    pitch_tried = any(len(tested[k]) > 1 for k in tracks if roles[k] in PITCHED)
     percussion_tried = any(sum(p[k] != previous[0][k] for k in drums) >= (2 if kits else 1)
                            for p in previous)
     first = [c for c, tried in ((pitched, pitch_tried), (drum, percussion_tried))
